@@ -1888,8 +1888,13 @@ fn input(page: &Page, event: &mut zgx::input::EventContext) {
             let (remainder, (dx, dy)) =
                 accumulate_scroll(page.scroll_remainder.get(), (delta_x, delta_y));
             page.scroll_remainder.set(remainder);
+            let mouse = window_mouse_event(page, x, y);
             if dx != 0 || dy != 0 {
-                host.send_mouse_wheel_event(window_mouse_event(page, x, y).as_ref(), dx, dy);
+                // zgx's scroll deltas are DOM-like (positive delta_y scrolls
+                // down, as the scene's own scrollers take them); CEF's
+                // `SendMouseWheelEvent` takes the native convention (positive
+                // scrolls up), so the axes flip here.
+                host.send_mouse_wheel_event(mouse.as_ref(), -dx, -dy);
             }
         }
         InputEvent::Focus => {
