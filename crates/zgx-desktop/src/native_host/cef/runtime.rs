@@ -879,6 +879,9 @@ pub(super) fn browser_created(creation_id: u64, identifier: i32) -> bool {
     super::cef_trace!(&format!(
         "ON_AFTER_CREATED id={creation_id} browser={identifier} active={creation_was_pending}"
     ));
+    super::cef_open_trace!(&format!(
+        "AFTER_CREATED id={creation_id} browser={identifier} active={creation_was_pending}"
+    ));
     assert!(
         tracker.open_ids.insert(identifier),
         "CEF reused a browser ID while the previous browser was still open"

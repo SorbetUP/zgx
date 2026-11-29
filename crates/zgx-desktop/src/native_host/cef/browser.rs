@@ -272,6 +272,12 @@ impl WebViewBackend for CefWebView {
             }
             return;
         }
+        if matches!(&command, WebViewCommand::LoadUrl(_)) {
+            super::cef_open_trace!(&format!(
+                "LOAD_URL_QUEUED backend_ready={}",
+                self.0.browser.borrow().is_some()
+            ));
+        }
         if let Some(browser) = self.0.browser.borrow().as_ref() {
             apply(&self.0, browser, command);
         } else {
@@ -636,6 +642,7 @@ fn delete_site_cookies(host: &BrowserHost, site: &str) -> Result<usize, String> 
 fn apply(page: &Page, browser: &Browser, command: WebViewCommand) {
     match command {
         WebViewCommand::LoadUrl(url) => {
+            super::cef_open_trace!("LOAD_URL_SENT");
             page.note_navigation();
             page.html_documents
                 .lock()
@@ -1032,6 +1039,10 @@ pub(super) fn backend(
     // navigation from the cold path without changing the ordering of more
     // complex command queues.
     let initial_url = web.initial_load_url();
+    super::cef_open_trace!(&format!(
+        "CREATE_INITIAL_URL present={}",
+        initial_url.is_some()
+    ));
     let url: CefString = initial_url.as_deref().unwrap_or("about:blank").into();
     let mut context = context;
     let mut extra_info = super::bridge::extra_info(web.options());
@@ -1054,7 +1065,8 @@ pub(super) fn backend(
     if let Some(initial_url) = initial_url.as_deref() {
         // Browser creation accepted the URL; remove only the exact still-sole
         // command so `attach()` cannot issue the same navigation again.
-        let _ = web.consume_initial_load_url(initial_url);
+        let consumed = web.consume_initial_load_url(initial_url);
+        super::cef_open_trace!(&format!("CREATE_INITIAL_URL_CONSUMED={consumed}"));
     }
     runtime::schedule_work(0);
     web.attach(Rc::new(CefWebView(page.clone())));
