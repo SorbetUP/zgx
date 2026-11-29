@@ -63,6 +63,16 @@ struct RendererBrowserConfig {
 /// renderer process, so stale entries are bounded.
 type FrameOrigins = Arc<Mutex<HashMap<(i32, String), (String, usize, usize)>>>;
 
+/// The origin attached to a page message: the browser-computed value stored
+/// at context creation, or "null" (opaque/untrusted) when unknown. Never
+/// derived from a JS-readable property at message time.
+fn resolve_frame_origin(entry: Option<&(String, usize, usize)>) -> String {
+    match entry {
+        Some((origin, ..)) if super::client::is_valid_security_origin(origin) => origin.clone(),
+        _ => "null".to_owned(),
+    }
+}
+
 wrap_v8_handler! {
     struct PostMessageHandler { frame: Frame, browser_id: i32, frame_origins: FrameOrigins }
     impl V8Handler {
@@ -94,45 +104,23 @@ wrap_v8_handler! {
                 return 1;
             }
             // SECURITY: attach the browser-computed security origin of this
-            // frame's document as a second argument. The receiver object of a
-            // normal `globalThis.__zgxNativePostMessage(...)` call IS the
-            // frame's global proxy; when its raw pointer matches the one
-            // recorded at context creation, we read `origin` live off the
-            // receiver (unforgeable on the real global) — this is always the
-            // CURRENT document's origin, even when the value captured at
-            // context creation was still the initial document's. The stored
-            // value is the fallback; a missing entry or a receiver that is
-            // not the recorded global fails safe to "null" (opaque origin =
-            // untrusted): e.g. a sandboxed iframe with an http(s) URL must
-            // NOT be attributed that http origin, and a forged receiver must
-            // not be able to claim any origin.
+            // frame's document as a second argument. The ONLY trusted source
+            // is the value captured in on_context_created, which runs before
+            // any page script in that context can redefine `Window.origin`
+            // (the HTML spec marks it [Replaceable], so a live read of the
+            // property is forgeable from page JS — we never do that here).
+            // A missing entry fails safe to "null" (opaque origin = untrusted):
+            // e.g. a sandboxed iframe with an http(s) URL must NOT be
+            // attributed that http origin. The receiver raw pointer no longer
+            // influences attribution: a page calling the function through
+            // `.call(otherObj, ...)` is still attributed the frame's true
+            // origin, never a chosen one.
             let frame_id = CefString::from(&self.frame.identifier()).to_string();
-            let object_raw = _object.as_ref().map(|object| object.get_raw() as usize);
-            let mut origins = self
+            let origins = self
                 .frame_origins
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let entry = origins.get(&(self.browser_id, frame_id.clone())).cloned();
-            let origin = match (entry, object_raw) {
-                (Some((stored, context_raw, global_raw)), Some(raw)) if raw == global_raw && global_raw != 0 => {
-                    let origin_key: CefString = "origin".into();
-                    let live = _object.and_then(|object| object.value_bykey(Some(&origin_key)))
-                        .filter(|value| value.is_string() != 0)
-                        .map(|value| CefString::from(&value.string_value()).to_string())
-                        .filter(|origin| super::client::is_valid_security_origin(origin));
-                    match live {
-                        Some(live) => {
-                            if live != stored {
-                                origins.insert((self.browser_id, frame_id.clone()), (live.clone(), context_raw, global_raw));
-                            }
-                            live
-                        }
-                        None => stored,
-                    }
-                }
-                (Some((stored, ..)), _) => stored,
-                (None, _) => "null".to_owned(),
-            };
+            let origin = resolve_frame_origin(origins.get(&(self.browser_id, frame_id.clone())));
             drop(origins);
             let name: CefString = MESSAGE_NAME.into();
             let Some(mut message) = process_message_create(Some(&name)) else {
@@ -233,15 +221,17 @@ wrap_render_process_handler! {
             let frame_id = CefString::from(&frame.identifier()).to_string();
             let main_frame = frame.is_main() != 0;
             // SECURITY: capture the security origin of this frame's document
-            // as computed by the browser itself. `globalThis.origin` is the
-            // serialized origin of the document's origin — unforgeable from
-            // page JS — and is "null" for opaque origins (sandboxed iframes,
-            // data:/about: documents). This is deliberately NOT derived from
-            // frame.url(): about:srcdoc/about:blank inherit the parent origin,
-            // a sandboxed iframe has an opaque origin even with an http(s)
-            // URL, and blob: carries its creator's origin. The value is stored
-            // renderer-side and attached to page messages by
-            // PostMessageHandler, so the page cannot claim another origin.
+            // exactly once, here. on_context_created runs before any page
+            // script in this context, so `globalThis.origin` is still the
+            // native getter — the HTML spec marks Window.origin [Replaceable],
+            // so after page JS runs the property can be redefined, which is
+            // why PostMessageHandler must NEVER re-read it live (it does not:
+            // it only uses the value stored here). "null" means an opaque
+            // origin (sandboxed iframe, data:/about: documents). This is
+            // deliberately NOT derived from frame.url(): about:srcdoc/
+            // about:blank inherit the parent origin, a sandboxed iframe has
+            // an opaque origin even with an http(s) URL, and blob: carries
+            // its creator's origin.
             if context.enter() != 0 {
                 let code: CefString = "String(globalThis.origin)".into();
                 let code_url: CefString = "zgx://bridge/origin".into();
@@ -434,7 +424,25 @@ pub(super) fn message_name() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_script, encode_script};
+    use super::{decode_script, encode_script, resolve_frame_origin};
+
+    #[test]
+    fn message_origin_comes_only_from_context_creation() {
+        // stored browser-computed origin is used verbatim
+        assert_eq!(
+            resolve_frame_origin(Some(&("https://app.example".to_owned(), 1, 2))),
+            "https://app.example"
+        );
+        assert_eq!(resolve_frame_origin(Some(&("null".to_owned(), 1, 2))), "null");
+        // missing entry or a non-origin string fails safe to opaque "null":
+        // a page can never make the bridge claim an origin it did not get
+        // from the browser at context creation
+        assert_eq!(resolve_frame_origin(None), "null");
+        assert_eq!(
+            resolve_frame_origin(Some(&("https://evil.example/path".to_owned(), 1, 2))),
+            "null"
+        );
+    }
 
     #[test]
     fn user_scripts_preserve_source_and_frame_scope() {
