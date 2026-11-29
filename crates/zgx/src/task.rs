@@ -473,13 +473,10 @@ mod tests {
         }
         Waker::from(Arc::new(Noop))
     }
-    fn poll_once<F: std::future::Future>(fut: &mut F) -> Option<F::Output> {
+    fn poll_once<F: std::future::Future>(fut: &mut std::pin::Pin<Box<F>>) -> Poll<F::Output> {
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
-        match std::pin::Pin::new(fut).poll(&mut cx) {
-            Poll::Ready(v) => Some(v),
-            Poll::Pending => None,
-        }
+        fut.as_mut().poll(&mut cx)
     }
 
     #[test]
@@ -488,13 +485,13 @@ mod tests {
         tx.try_send(1).unwrap();
         tx.try_send(2).unwrap();
         assert_eq!(tx.try_send(3), Err(TrySendError::Full(3)), "full queue hands the value back");
-        let mut fut = rx.recv();
-        assert_eq!(poll_once(&mut fut), Some(1), "oldest first");
+        let mut fut = Box::pin(rx.recv());
+        assert_eq!(poll_once(&mut fut), Poll::Ready(Some(1)), "oldest first");
         tx.try_send(3).unwrap();
-        assert_eq!(poll_once(&mut fut), Some(2));
-        assert_eq!(poll_once(&mut fut), Some(3));
+        assert_eq!(poll_once(&mut fut), Poll::Ready(Some(2)));
+        assert_eq!(poll_once(&mut fut), Poll::Ready(Some(3)));
         drop(tx);
-        assert_eq!(poll_once(&mut fut), None, "closed and empty ends the stream");
+        assert_eq!(poll_once(&mut fut), Poll::Ready(None), "closed and empty ends the stream");
     }
 
     #[test]
