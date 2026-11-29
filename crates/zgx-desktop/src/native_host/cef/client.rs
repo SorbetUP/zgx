@@ -84,6 +84,7 @@ pub(super) struct RenderState {
     /// Whether this page has produced its first visible CEF frame. Used only
     /// to make opt-in cold-open traces comparable to the GPU upload marker.
     pub first_visible_paint: Rc<Cell<bool>>,
+    pub trace_id: u64,
 }
 
 #[derive(Clone)]
@@ -600,7 +601,7 @@ wrap_render_handler! {
                 return;
             }
             if !self.state.first_visible_paint.replace(true) {
-                super::cef_open_trace!("FIRST_VISIBLE_ON_PAINT");
+                super::cef_open_trace!(&format!("FIRST_VISIBLE_ON_PAINT id={}", self.state.trace_id));
             }
             // Copy only the dirty rects CEF reported (full copy on resize),
             // instead of memcpy-ing the whole frame on every paint.
@@ -629,6 +630,7 @@ wrap_load_handler! {
         web: zgx::web_view::WeakWebView,
         navigation_started: Rc<dyn Fn()>,
         origins: OriginStoreHandle,
+        trace_id: u64,
         // Native chrome hook: called with the main frame's URL on every
         // navigation, so a popup window's title bar can show the origin it
         // displays (never the page's own title).
@@ -637,7 +639,7 @@ wrap_load_handler! {
     impl LoadHandler {
         fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut cef::Frame>, _transition: TransitionType) {
             let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
-            super::cef_open_trace!("MAIN_LOAD_START");
+            super::cef_open_trace!(&format!("MAIN_LOAD_START id={}", self.trace_id));
             (self.navigation_started)();
             let url = CefString::from(&frame.url()).to_string();
             let web = self.web.clone();
@@ -673,7 +675,7 @@ wrap_load_handler! {
                 super::runtime::record_visited_origin(&self.origins, origin);
             }
             let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
-            super::cef_open_trace!("MAIN_LOAD_END");
+            super::cef_open_trace!(&format!("MAIN_LOAD_END id={}", self.trace_id));
             let url = CefString::from(&frame.url()).to_string();
             let (can_go_back, can_go_forward) = browser
                 .map(|browser| (browser.can_go_back() != 0, browser.can_go_forward() != 0))
@@ -1737,6 +1739,7 @@ pub(super) fn client(
     origin_title: Option<Rc<dyn Fn(&str)>>,
     visible: Rc<Cell<u32>>,
     first_visible_paint: Rc<Cell<bool>>,
+    trace_id: u64,
 ) -> Client {
     let state = RenderState {
         frame,
@@ -1746,6 +1749,7 @@ pub(super) fn client(
         invalidate,
         visible,
         first_visible_paint,
+        trace_id,
     };
     let render = CEFRenderHandler::new(state, drag_start);
     let find_replies = callbacks.find_replies.clone();
@@ -1766,6 +1770,7 @@ pub(super) fn client(
         web.clone(),
         navigation_started,
         origins,
+        trace_id,
         origin_title.clone(),
     );
     let display = CEFDisplayHandler::new(web.clone(), origin_title);

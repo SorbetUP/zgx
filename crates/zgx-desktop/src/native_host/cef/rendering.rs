@@ -243,6 +243,7 @@ pub(super) struct Painter {
     scale: Arc<Mutex<f32>>,
     browser: Rc<RefCell<Option<Browser>>>,
     first_frame_uploaded: bool,
+    trace_id: u64,
 }
 
 impl Painter {
@@ -253,6 +254,7 @@ impl Painter {
         scale: Arc<Mutex<f32>>,
         browser: Rc<RefCell<Option<Browser>>>,
         visible: Rc<Cell<u32>>,
+        trace_id: u64,
     ) -> Self {
         Self {
             frame,
@@ -265,6 +267,7 @@ impl Painter {
             scale,
             browser,
             first_frame_uploaded: false,
+            trace_id,
         }
     }
 }
@@ -445,7 +448,7 @@ impl Viewport for Painter {
                 }
                 if !self.first_frame_uploaded {
                     self.first_frame_uploaded = true;
-                    super::cef_open_trace!("FIRST_FRAME_GPU_UPLOAD_RECORDED");
+                    super::cef_open_trace!(&format!("FIRST_FRAME_GPU_UPLOAD_RECORDED id={}", self.trace_id));
                 }
             }
             // `take_pending` already marked the frame consumed.

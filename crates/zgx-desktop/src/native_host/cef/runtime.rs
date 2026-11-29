@@ -116,8 +116,12 @@ pub(super) fn trace_open_impl(message: &str) {
         return;
     }
     let elapsed = OPEN_TRACE_EPOCH.get_or_init(Instant::now).elapsed();
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
     eprintln!(
-        "[CEF_OPEN +{:.3}ms] {message}",
+        "[CEF_OPEN unix_ms={unix_ms} +{:.3}ms] {message}",
         elapsed.as_secs_f64() * 1000.
     );
 }

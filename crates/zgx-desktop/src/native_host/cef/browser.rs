@@ -797,6 +797,7 @@ pub(super) fn backend(
     let context = runtime::request_context(&profile, persistent)?;
     let permissions = runtime::permission_store(&profile, persistent)?;
     let origins = runtime::origin_store(&profile, persistent)?;
+    let creation_id = runtime::browser_creation_started();
     let frame = Arc::new(Mutex::default());
     let popup = Arc::new(Mutex::default());
     let size = Arc::new(Mutex::new((1024, 768)));
@@ -810,6 +811,7 @@ pub(super) fn backend(
         scale.clone(),
         browser.clone(),
         visible.clone(),
+        creation_id,
     ));
     let page = Rc::new(Page {
         web: web.downgrade(),
@@ -857,7 +859,6 @@ pub(super) fn backend(
     let closed_frame = page.frame.clone();
     let closed_popup = page.popup.clone();
     let navigation_weak = Rc::downgrade(&page);
-    let creation_id = runtime::browser_creation_started();
     page.creation_id.set(Some(creation_id));
     // Popups this page opens, tracked until each popup is aborted or closed so
     // a closing opener can cancel or close them.
@@ -1010,6 +1011,7 @@ pub(super) fn backend(
         None,
         page.visible.clone(),
         Rc::new(Cell::new(false)),
+        creation_id,
     );
     let info = WindowInfo {
         windowless_rendering_enabled: 1,
@@ -1141,6 +1143,7 @@ pub(super) fn prepare_popup(
         scale.clone(),
         browser.clone(),
         visible.clone(),
+        creation_id,
     ));
     let page = Rc::new(Page {
         web: page_web.clone(),
@@ -1227,6 +1230,7 @@ pub(super) fn prepare_popup(
             }
         }),
         created: Rc::new(move |browser| {
+            super::cef_open_trace!(&format!("AFTER_CREATED id={creation_id} browser={}", browser.identifier()));
             let current_url = browser
                 .main_frame()
                 .map(|frame| CefString::from(&frame.url()).to_string())
@@ -1344,6 +1348,7 @@ pub(super) fn prepare_popup(
         Some(origin_title),
         page.visible.clone(),
         Rc::new(Cell::new(false)),
+        creation_id,
     );
     let content = view(page.clone());
     // Automated CEF fixtures keep the parent window off-screen so they do not
