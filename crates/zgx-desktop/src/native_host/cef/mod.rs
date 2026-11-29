@@ -22,7 +22,9 @@ pub(crate) use cef_trace;
 #[cfg(debug_assertions)]
 macro_rules! cef_open_trace {
     ($message:expr $(,)?) => {
-        $crate::native_host::cef::runtime::trace_open_impl($message)
+        if $crate::native_host::cef::trace_open_enabled() {
+            $crate::native_host::cef::trace_open_impl($message)
+        }
     };
 }
 #[cfg(not(debug_assertions))]
@@ -30,6 +32,16 @@ macro_rules! cef_open_trace {
     ($message:expr $(,)?) => {};
 }
 pub(crate) use cef_open_trace;
+
+#[cfg(debug_assertions)]
+pub(crate) fn trace_open_impl(message: &str) {
+    runtime::trace_open_impl(message);
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn trace_open_enabled() -> bool {
+    runtime::trace_open_enabled()
+}
 
 pub(crate) fn page_views(
     dialogs: crate::FileDialogs,

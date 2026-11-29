@@ -1189,6 +1189,9 @@ impl Application {
                 // generation makes already queued timer events harmless when
                 // a newer request supersedes them before dispatch.
                 let sequence = generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                crate::native_host::cef::cef_open_trace!(&format!(
+                    "PUMP_ZGX_ENQUEUE sequence={sequence} delay_ms={delay_ms}"
+                ));
                 crate::native_host::cef::cef_trace!(&format!(
                     "PUMP_SCHEDULE sequence={sequence} delay_ms={delay_ms}"
                 ));
@@ -8431,6 +8434,15 @@ impl WindowManager {
             std::time::Instant::now(),
         );
         self.cef_deadline.set(pending);
+        let now = std::time::Instant::now();
+        let deadline_delta_us = if deadline >= now {
+            deadline.duration_since(now).as_micros() as i128
+        } else {
+            -(now.duration_since(deadline).as_micros() as i128)
+        };
+        crate::native_host::cef::cef_open_trace!(&format!(
+            "PUMP_ZGX_DISPATCH sequence={sequence} action={action:?} deadline_delta_us={deadline_delta_us}"
+        ));
         if !matches!(action, CefPumpAction::PumpNow) {
             return;
         }
@@ -8461,6 +8473,9 @@ impl WindowManager {
             }
             #[cfg(feature = "cef")]
             Event::CefMessagePump(sequence, deadline) => {
+                crate::native_host::cef::cef_open_trace!(&format!(
+                    "PUMP_EVENT_DELIVER sequence={sequence}"
+                ));
                 crate::native_host::cef::cef_trace!(&format!("EVENT_CEF_PUMP sequence={sequence}"));
                 self.cef_pump_request(sequence, deadline);
             }

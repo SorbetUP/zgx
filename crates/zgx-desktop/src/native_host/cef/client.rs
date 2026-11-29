@@ -447,6 +447,10 @@ wrap_life_span_handler! {
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
+                super::cef_open_trace!(&format!(
+                    "CEF_AFTER_CREATED_DISPATCH browser={}",
+                    browser.identifier()
+                ));
                 super::cef_trace!(&format!(
                     "CEF_ON_AFTER_CREATED browser={}",
                     browser.identifier()
@@ -600,12 +604,22 @@ wrap_render_handler! {
                 drop(frame);
                 return;
             }
-            if !self.state.first_visible_paint.replace(true) {
+            let first_visible_paint = !self.state.first_visible_paint.replace(true);
+            if first_visible_paint {
                 super::cef_open_trace!(&format!("FIRST_VISIBLE_ON_PAINT id={}", self.state.trace_id));
             }
             // Copy only the dirty rects CEF reported (full copy on resize),
             // instead of memcpy-ing the whole frame on every paint.
             frame.blit(pixels, width, height, &paint.dirty_rects);
+            if first_visible_paint {
+                super::cef_open_trace!(&format!(
+                    "FIRST_FRAME_CPU_COPY_DONE id={} size={}x{} dirty_rects={}",
+                    self.state.trace_id,
+                    width,
+                    height,
+                    paint.dirty_rects.len()
+                ));
+            }
             frame.revision = frame.revision.wrapping_add(1);
             drop(frame);
             (self.state.invalidate)();

@@ -794,6 +794,7 @@ pub(super) fn backend(
     {
         return Ok(page.0.clone());
     }
+    super::cef_open_trace!("BACKEND_BEGIN");
     runtime::initialize()?;
     runtime::ensure_accepting_browsers()?;
     let (profile, persistent) = match &web.options().profile {
@@ -802,8 +803,12 @@ pub(super) fn backend(
         WebProfile::Named(id) => (format!("named:{id}"), true),
     };
     let context = runtime::request_context(&profile, persistent)?;
+    super::cef_open_trace!(&format!("REQUEST_CONTEXT_READY persistent={persistent}"));
     let permissions = runtime::permission_store(&profile, persistent)?;
+    super::cef_open_trace!("PERMISSION_STORE_READY");
     let origins = runtime::origin_store(&profile, persistent)?;
+    super::cef_open_trace!("ORIGIN_STORE_READY");
+    super::cef_open_trace!(&format!("PROFILE_SERVICES_READY persistent={persistent}"));
     let creation_id = runtime::browser_creation_started();
     let frame = Arc::new(Mutex::default());
     let popup = Arc::new(Mutex::default());
@@ -867,6 +872,7 @@ pub(super) fn backend(
     let closed_popup = page.popup.clone();
     let navigation_weak = Rc::downgrade(&page);
     page.creation_id.set(Some(creation_id));
+    super::cef_open_trace!(&format!("PAGE_STATE_READY id={creation_id}"));
     // Popups this page opens, tracked until each popup is aborted or closed so
     // a closing opener can cancel or close them.
     let pending_popups: Rc<RefCell<HashMap<i32, client::PopupPending>>> =
@@ -888,6 +894,10 @@ pub(super) fn backend(
             }
         }),
         created: Rc::new(move |browser| {
+            super::cef_open_trace!(&format!(
+                "AFTER_CREATED_CALLBACK_BEGIN id={creation_id} browser={}",
+                browser.identifier()
+            ));
             if let Some(page) = created_weak.upgrade()
                 && page.creation_id.get() == Some(creation_id)
             {
@@ -901,6 +911,10 @@ pub(super) fn backend(
                 runtime::defer_browser_close(browser.clone(), "register_failed");
                 return;
             }
+            super::cef_open_trace!(&format!(
+                "AFTER_CREATED_BROWSER_TRACKED id={creation_id} browser={}",
+                browser.identifier()
+            ));
             let Some(page) = created_weak.upgrade() else {
                 runtime::defer_browser_close(browser.clone(), "controller_gone");
                 return;
@@ -925,14 +939,23 @@ pub(super) fn backend(
                 );
                 page.devtools_registration
                     .replace(host.add_dev_tools_message_observer(Some(&mut observer)));
-                host.was_hidden((page.visible.get() == 0) as i32);
+                let hidden = page.visible.get() == 0;
+                super::cef_open_trace!(&format!(
+                    "AFTER_CREATED_VISIBILITY id={creation_id} hidden={hidden}"
+                ));
+                host.was_hidden(hidden as i32);
                 host.invalidate(PaintElementType::VIEW);
             }
             let pending_site_data = std::mem::take(&mut *page.pending_site_data.borrow_mut());
+            let pending_site_data_count = pending_site_data.len();
+            let pending = std::mem::take(&mut *page.pending.borrow_mut());
+            super::cef_open_trace!(&format!(
+                "AFTER_CREATED_PENDING id={creation_id} site_data={pending_site_data_count} commands={}",
+                pending.len()
+            ));
             for (url, reply) in pending_site_data {
                 start_clear_site_data(&page, &browser, &url, reply);
             }
-            let pending = std::mem::take(&mut *page.pending.borrow_mut());
             for command in pending {
                 apply(&page, &browser, command);
             }
@@ -946,6 +969,7 @@ pub(super) fn backend(
                     crash_page.fixture_crash_renderer();
                 });
             }
+            super::cef_open_trace!(&format!("AFTER_CREATED_CALLBACK_DONE id={creation_id}"));
             runtime::schedule_work(0);
             let _ = page.web.upgrade();
         }),
@@ -1020,6 +1044,7 @@ pub(super) fn backend(
         Rc::new(Cell::new(false)),
         creation_id,
     );
+    super::cef_open_trace!(&format!("CEF_CLIENT_READY id={creation_id}"));
     let info = WindowInfo {
         windowless_rendering_enabled: 1,
         shared_texture_enabled: 0,
@@ -1046,6 +1071,10 @@ pub(super) fn backend(
     let url: CefString = initial_url.as_deref().unwrap_or("about:blank").into();
     let mut context = context;
     let mut extra_info = super::bridge::extra_info(web.options());
+    super::cef_open_trace!(&format!(
+        "CREATE_BROWSER_CALL_BEGIN id={creation_id} initial_url={}",
+        initial_url.is_some()
+    ));
     let accepted = browser_host_create_browser(
         Some(&info),
         Some(&mut client.clone()),
@@ -1054,6 +1083,10 @@ pub(super) fn backend(
         extra_info.as_mut(),
         Some(&mut context),
     );
+    super::cef_open_trace!(&format!(
+        "CREATE_BROWSER_CALL_RETURN id={creation_id} accepted={}",
+        accepted != 0
+    ));
     if accepted == 0 {
         super::cef_trace!(&format!("CEF_CREATE_REJECTED id={creation_id}"));
         runtime::browser_creation_failed(creation_id);
@@ -1427,6 +1460,11 @@ pub(super) fn view(page: Rc<Page>) -> View {
             .on_event(move |event| input(&event_page, event))
             .accessible_label("Web page")
             .on_mount(move |handle| {
+                let visible_before_mount = mount_page.visible.get();
+                let browser_ready = mount_page.browser.borrow().is_some();
+                super::cef_open_trace!(&format!(
+                    "WEBVIEW_MOUNT visible_before={visible_before_mount} browser_ready={browser_ready}"
+                ));
                 mount_page.node.set(Some(handle.node()));
                 *mount_page.scene.borrow_mut() = handle
                     .scene()
@@ -1436,6 +1474,7 @@ pub(super) fn view(page: Rc<Page>) -> View {
                     && let Some(browser) = mount_page.browser.borrow().as_ref()
                     && let Some(host) = browser.host()
                 {
+                    super::cef_open_trace!("BROWSER_VISIBILITY hidden=false reason=mount");
                     host.was_hidden(0);
                     host.invalidate(PaintElementType::VIEW);
                 }

@@ -337,6 +337,13 @@ impl Viewport for Painter {
             shared.dirty_full = false;
         }
         if !hidden && source_size.0 > 0 && source_size.1 > 0 && shared.revision != shared.consumed {
+            let first_upload = !self.first_frame_uploaded;
+            if first_upload {
+                super::cef_open_trace!(&format!(
+                    "FIRST_FRAME_GPU_UPLOAD_BEGIN id={} size={}x{}",
+                    self.trace_id, source_size.0, source_size.1
+                ));
+            }
             let fresh = blit
                 .texture
                 .as_ref()

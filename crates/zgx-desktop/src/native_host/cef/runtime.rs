@@ -39,6 +39,8 @@ static BROWSERS: OnceLock<Mutex<BrowserTracker>> = OnceLock::new();
 #[cfg(debug_assertions)]
 static OPEN_TRACE_EPOCH: OnceLock<Instant> = OnceLock::new();
 #[cfg(debug_assertions)]
+static OPEN_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+#[cfg(debug_assertions)]
 static CLOSE_RACE_DIAGNOSTIC_LOCK: Mutex<()> = Mutex::new(());
 
 /// Read a CEF tuning variable under its generic `ZGX_CEF_*` name, falling
@@ -111,8 +113,15 @@ pub(super) fn trace_close_race_impl(message: &str) {
 /// debug-only and opt-in; it records stage names and durations, never URLs or
 /// page contents.
 #[cfg(debug_assertions)]
+pub(super) fn trace_open_enabled() -> bool {
+    *OPEN_TRACE_ENABLED.get_or_init(|| {
+        std::env::var_os("ZGX_CEF_OPEN_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+#[cfg(debug_assertions)]
 pub(super) fn trace_open_impl(message: &str) {
-    if std::env::var_os("ZGX_CEF_OPEN_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+    if !trace_open_enabled() {
         return;
     }
     let elapsed = OPEN_TRACE_EPOCH.get_or_init(Instant::now).elapsed();
@@ -121,7 +130,8 @@ pub(super) fn trace_open_impl(message: &str) {
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
     eprintln!(
-        "[CEF_OPEN unix_ms={unix_ms} +{:.3}ms] {message}",
+        "[CEF_OPEN pid={} unix_ms={unix_ms} +{:.3}ms] {message}",
+        std::process::id(),
         elapsed.as_secs_f64() * 1000.
     );
 }
@@ -264,6 +274,10 @@ wrap_browser_process_handler! {
     struct PumpHandler { schedule: Arc<dyn Fn(i64)> }
     impl BrowserProcessHandler {
     fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+        super::cef_open_trace!(&format!(
+            "PUMP_CEF_REQUEST delay_ms={delay_ms} pid={}",
+            std::process::id()
+        ));
         schedule_while_running(
             SHUTDOWN_COMPLETE.load(std::sync::atomic::Ordering::Acquire),
             Some(&self.schedule),
@@ -383,9 +397,16 @@ fn execute_process_with_args(args: Args, sandbox_info: *mut u8) -> Result<Option
     let handler = PumpHandler::new(Arc::new(|_| {}));
     let renderer = super::bridge::render_process_handler();
     let mut app = CEFApplication::new(handler, renderer, use_mock_keychain(), use_disable_gpu());
+    super::cef_open_trace!(&format!("EXECUTE_PROCESS_START pid={}", std::process::id()));
     let code = cef::execute_process(Some(args.as_main_args()), Some(&mut app), sandbox_info);
     PROCESSED.with(|done| done.set(true));
-    Ok((code >= 0).then_some(code))
+    let result = (code >= 0).then_some(code);
+    super::cef_open_trace!(&format!(
+        "EXECUTE_PROCESS_RETURN pid={} helper={} code={code}",
+        std::process::id(),
+        result.is_some()
+    ));
+    Ok(result)
 }
 
 /// Run the bundled helper executable with the same renderer-process
@@ -437,6 +458,7 @@ fn runtime_dir() -> Result<PathBuf, String> {
 }
 
 fn initialize_inner() -> Result<Runtime, String> {
+    super::cef_open_trace!("INITIALIZE_INNER_BEGIN");
     if !PROCESSED.with(std::cell::Cell::get) {
         return Err("CEF execute_process() must run before ZGX application initialization".into());
     }
@@ -492,6 +514,7 @@ fn initialize_inner() -> Result<Runtime, String> {
         log_severity: LogSeverity::WARNING,
         ..Default::default()
     };
+    super::cef_open_trace!("INITIALIZE_SETTINGS_READY");
     let schedule = SCHEDULER
         .with(|slot| slot.borrow().clone())
         .ok_or("CEF message pump was not connected to the ZGX event loop")?;
@@ -506,12 +529,17 @@ fn initialize_inner() -> Result<Runtime, String> {
     let sandbox_info = WINDOWS_SANDBOX_INFO.with(std::cell::Cell::get);
     #[cfg(not(target_os = "windows"))]
     let sandbox_info = std::ptr::null_mut();
+    super::cef_open_trace!("CEF_INITIALIZE_CALL_BEGIN");
     let initialized = cef::initialize(
         Some(args.as_main_args()),
         Some(&settings),
         Some(&mut app),
         sandbox_info,
     );
+    super::cef_open_trace!(&format!(
+        "CEF_INITIALIZE_CALL_RETURN initialized={}",
+        initialized != 0
+    ));
     if initialized == 0 {
         return Err("CEF initialization failed (sandbox is required)".into());
     }
@@ -662,10 +690,16 @@ pub(super) fn request_context(profile: &str, persistent: bool) -> Result<Request
                 .map_err(|error| format!("cannot create CEF profile store: {error}"))?;
             settings.cache_path = cache_path.to_string_lossy().as_ref().into();
         }
-        let context =
-            cef::request_context_create_context(Some(&settings), None).ok_or_else(|| {
-                format!("CEF could not create request context for profile `{profile}`")
-            })?;
+        let context = {
+            super::cef_open_trace!(&format!(
+                "REQUEST_CONTEXT_CALL_BEGIN persistent={persistent}"
+            ));
+            cef::request_context_create_context(Some(&settings), None)
+        }
+        .ok_or_else(|| format!("CEF could not create request context for profile `{profile}`"))?;
+        super::cef_open_trace!(&format!(
+            "REQUEST_CONTEXT_CALL_RETURN persistent={persistent}"
+        ));
         super::cef_open_trace!(&format!(
             "REQUEST_CONTEXT_CREATE_DONE persistent={persistent}"
         ));
@@ -752,6 +786,7 @@ fn profile_component(profile: &str) -> Result<String, String> {
 }
 
 pub(super) fn pump() {
+    let pump_started = std::time::Instant::now();
     #[cfg(debug_assertions)]
     let pump_number = PUMP_CALLS.with(|count| {
         let next = count.get().saturating_add(1);
@@ -763,6 +798,7 @@ pub(super) fn pump() {
         super::cef_trace!(&format!("PUMP begin n={pump_number}"));
     }
     if !PUMPING.with(enter_pump) {
+        super::cef_open_trace!("PUMP_REENTRANT deferred=true");
         super::cef_trace!("PUMP reentrant deferred");
         // CEF may enter a nested native message loop while work is running.
         // Record the request; do not schedule into the nested loop, which
@@ -771,10 +807,18 @@ pub(super) fn pump() {
         return;
     }
     RUNTIME.with(|runtime| {
-        if runtime.borrow().is_some() {
+        let initialized = runtime.borrow().is_some();
+        super::cef_open_trace!(&format!(
+            "PUMP_WORK_BEGIN runtime_initialized={initialized}"
+        ));
+        if initialized {
             cef::do_message_loop_work();
         }
     });
+    super::cef_open_trace!(&format!(
+        "PUMP_WORK_END elapsed_us={}",
+        pump_started.elapsed().as_micros()
+    ));
     PUMPING.with(|pumping| pumping.set(false));
     if PUMP_DEFERRED.with(take_deferred_pump) {
         super::cef_trace!("PUMP deferred request scheduled after return");
