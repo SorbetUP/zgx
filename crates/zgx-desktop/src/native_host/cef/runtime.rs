@@ -175,10 +175,9 @@ struct Runtime {
     contexts: HashMap<String, RequestContext>,
     permissions: HashMap<String, PermissionStoreHandle>,
     /// Visited-origin registries of persistent profiles, loaded from disk
-    /// when the profile opens. Ephemeral profiles keep theirs in
-    /// `session_origins` only, so their visits never reach a disk registry.
+    /// when the profile opens. Ephemeral registries live only in their page
+    /// and popup owners, so they drop with the last browser using them.
     origins: HashMap<String, OriginStoreHandle>,
-    session_origins: HashMap<String, OriginStoreHandle>,
     browsers: HashMap<i32, Browser>,
     deferred_browser_closes: VecDeque<Browser>,
     shutting_down: bool,
@@ -497,7 +496,6 @@ fn initialize_inner() -> Result<Runtime, String> {
         contexts: HashMap::new(),
         permissions: HashMap::new(),
         origins: HashMap::new(),
-        session_origins: HashMap::new(),
         browsers: HashMap::new(),
         deferred_browser_closes: VecDeque::new(),
         shutting_down: false,
@@ -1002,6 +1000,10 @@ const MAX_VISITED_ORIGINS: usize = 10_000;
 
 pub(super) type OriginStoreHandle = Rc<RefCell<VisitedOriginStore>>;
 
+fn ephemeral_origin_store() -> Result<OriginStoreHandle, String> {
+    Ok(Rc::new(RefCell::new(VisitedOriginStore::load(None)?)))
+}
+
 /// The HTTP(S) origins a profile has committed navigations to, oldest first.
 /// Persistent profiles write the registry to `visited-origins.json` under the
 /// profile's data directory (atomically), so site-data removal still knows
@@ -1014,16 +1016,6 @@ pub(super) struct VisitedOriginStore {
 }
 
 impl VisitedOriginStore {
-    /// An in-RAM-only registry (ephemeral profiles).
-    #[cfg(test)]
-    fn session() -> Self {
-        Self {
-            order: VecDeque::new(),
-            seen: HashSet::new(),
-            path: None,
-        }
-    }
-
     fn load(path: Option<PathBuf>) -> Result<Self, String> {
         let mut store = Self {
             order: VecDeque::new(),
@@ -1111,27 +1103,24 @@ pub(super) fn registrable_domain(host: &str) -> Option<String> {
 /// persistent profile opens and kept in RAM only for ephemeral ones.
 pub(super) fn origin_store(profile: &str, persistent: bool) -> Result<OriginStoreHandle, String> {
     initialize()?;
+    if !persistent {
+        // Ephemeral contexts are created per controller, so they do not need
+        // a runtime-wide registry. Page and popup callbacks keep this Rc alive
+        // only while the corresponding browser tree exists.
+        return ephemeral_origin_store();
+    }
     RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         let runtime = runtime.as_mut().expect("runtime initialized");
-        let registry = if persistent {
-            &mut runtime.origins
-        } else {
-            &mut runtime.session_origins
-        };
-        if let Some(store) = registry.get(profile) {
+        if let Some(store) = runtime.origins.get(profile) {
             return Ok(store.clone());
         }
-        let path = if persistent {
-            let directory = data_root()?.join(profile_component(profile)?);
-            std::fs::create_dir_all(&directory)
-                .map_err(|error| format!("cannot create visited-origin registry: {error}"))?;
-            Some(directory.join("visited-origins.json"))
-        } else {
-            None
-        };
+        let directory = data_root()?.join(profile_component(profile)?);
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("cannot create visited-origin registry: {error}"))?;
+        let path = Some(directory.join("visited-origins.json"));
         let store = Rc::new(RefCell::new(VisitedOriginStore::load(path)?));
-        registry.insert(profile.to_owned(), store.clone());
+        runtime.origins.insert(profile.to_owned(), store.clone());
         Ok(store)
     })
 }
@@ -1212,7 +1201,7 @@ mod tests {
     use std::{cell::RefCell, collections::HashMap, fs, path::Path, rc::Rc, time::SystemTime};
 
     fn session_store() -> OriginStoreHandle {
-        Rc::new(RefCell::new(VisitedOriginStore::session()))
+        super::ephemeral_origin_store().unwrap()
     }
 
     #[test]
@@ -1261,6 +1250,28 @@ mod tests {
         assert_eq!(registrable_domain("com").as_deref(), Some("com"));
         assert_eq!(registrable_domain("."), None);
         assert_eq!(registrable_domain(""), None);
+    }
+
+    #[test]
+    fn ephemeral_origin_registry_is_owned_by_its_page_tree() {
+        let first = session_store();
+        let second = session_store();
+        assert!(!Rc::ptr_eq(&first, &second));
+        record_visited_origin(&first, "https://ephemeral-one.example/".into());
+        assert!(
+            first
+                .borrow()
+                .seen
+                .contains("https://ephemeral-one.example/")
+        );
+        assert!(
+            !second
+                .borrow()
+                .seen
+                .contains("https://ephemeral-one.example/")
+        );
+        assert!(first.borrow().path.is_none());
+        assert!(second.borrow().path.is_none());
     }
 
     #[test]
