@@ -360,6 +360,107 @@ impl<T> Drop for LatestReceiver<T> {
     }
 }
 
+/// Why [`QueueSender::try_send`] refused a value.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TrySendError<T> {
+    /// The bounded queue is full: the value is handed back, never dropped.
+    Full(T),
+    /// The receiver is gone.
+    Closed(T),
+}
+
+/// A bounded FIFO of values another thread produces, for a task on the UI
+/// thread. Unlike [`latest`], nothing is ever coalesced or overwritten: a
+/// full queue refuses the send, so a caller can answer "busy" instead of
+/// silently losing a command (the control API's RPCs rely on this).
+pub fn queue<T: Send + 'static>(capacity: usize) -> (QueueSender<T>, QueueReceiver<T>) {
+    let shared = Arc::new(Mutex::new(Queue {
+        values: std::collections::VecDeque::with_capacity(capacity.max(1)),
+        capacity: capacity.max(1),
+        waker: None,
+        senders: 1,
+        receiving: true,
+    }));
+    (QueueSender(shared.clone()), QueueReceiver(shared))
+}
+struct Queue<T> {
+    values: std::collections::VecDeque<T>,
+    capacity: usize,
+    waker: Option<Waker>,
+    senders: usize,
+    receiving: bool,
+}
+/// The sending side of [`queue`]: any thread, cloneable.
+pub struct QueueSender<T>(Arc<Mutex<Queue<T>>>);
+impl<T> QueueSender<T> {
+    /// Push `value` if there is room; wake the reader. `Full`/`Closed` hand
+    /// the value back — it is never dropped silently.
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        let waker = {
+            let mut queue = self.0.lock().unwrap();
+            if !queue.receiving {
+                return Err(TrySendError::Closed(value));
+            }
+            if queue.values.len() >= queue.capacity {
+                return Err(TrySendError::Full(value));
+            }
+            queue.values.push_back(value);
+            queue.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(())
+    }
+}
+impl<T> Clone for QueueSender<T> {
+    fn clone(&self) -> Self {
+        self.0.lock().unwrap().senders += 1;
+        Self(self.0.clone())
+    }
+}
+impl<T> Drop for QueueSender<T> {
+    fn drop(&mut self) {
+        let waker = {
+            let mut queue = self.0.lock().unwrap();
+            queue.senders -= 1;
+            if queue.senders > 0 {
+                return;
+            }
+            queue.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+/// The receiving side of [`queue`], for one task on the UI thread.
+pub struct QueueReceiver<T>(Arc<Mutex<Queue<T>>>);
+impl<T> QueueReceiver<T> {
+    /// The oldest value sent, or `None` once every sender is gone and the
+    /// queue is empty.
+    pub fn recv(&mut self) -> impl Future<Output = Option<T>> + '_ {
+        std::future::poll_fn(move |cx| {
+            let mut queue = self.0.lock().unwrap();
+            if let Some(value) = queue.values.pop_front() {
+                return Poll::Ready(Some(value));
+            }
+            if queue.senders == 0 {
+                return Poll::Ready(None);
+            }
+            queue.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+    }
+}
+impl<T> Drop for QueueReceiver<T> {
+    fn drop(&mut self) {
+        let mut queue = self.0.lock().unwrap();
+        queue.receiving = false;
+        queue.values.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
