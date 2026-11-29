@@ -242,6 +242,7 @@ pub(super) struct Painter {
     page_size: Arc<Mutex<(i32, i32)>>,
     scale: Arc<Mutex<f32>>,
     browser: Rc<RefCell<Option<Browser>>>,
+    first_frame_uploaded: bool,
 }
 
 impl Painter {
@@ -263,6 +264,7 @@ impl Painter {
             page_size,
             scale,
             browser,
+            first_frame_uploaded: false,
         }
     }
 }
@@ -377,7 +379,9 @@ impl Viewport for Painter {
             let region = if fresh {
                 None
             } else {
-                pending.as_deref().and_then(|rects| dirty_union(rects, source_size))
+                pending
+                    .as_deref()
+                    .and_then(|rects| dirty_union(rects, source_size))
             };
             let Blit {
                 texture, staging, ..
@@ -438,6 +442,10 @@ impl Viewport for Painter {
                             depth_or_array_layers: 1,
                         },
                     );
+                }
+                if !self.first_frame_uploaded {
+                    self.first_frame_uploaded = true;
+                    super::cef_open_trace!("FIRST_FRAME_GPU_UPLOAD_RECORDED");
                 }
             }
             // `take_pending` already marked the frame consumed.

@@ -11,6 +11,8 @@ use std::{
 use cef::{self, args::Args, *};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock, atomic::AtomicBool};
+#[cfg(debug_assertions)]
+use std::time::Instant;
 
 pub(super) type PumpScheduler = Arc<dyn Fn(i64)>;
 
@@ -34,6 +36,8 @@ thread_local! {
 }
 
 static BROWSERS: OnceLock<Mutex<BrowserTracker>> = OnceLock::new();
+#[cfg(debug_assertions)]
+static OPEN_TRACE_EPOCH: OnceLock<Instant> = OnceLock::new();
 #[cfg(debug_assertions)]
 static CLOSE_RACE_DIAGNOSTIC_LOCK: Mutex<()> = Mutex::new(());
 
@@ -101,6 +105,21 @@ pub(super) fn trace_close_race_impl(message: &str) {
         .append(true)
         .open(diagnostic)
         .and_then(|mut file| writeln!(file, "{message}"));
+}
+
+/// Emit stage timings for a manually reproduced cold-open trace. This is
+/// debug-only and opt-in; it records stage names and durations, never URLs or
+/// page contents.
+#[cfg(debug_assertions)]
+pub(super) fn trace_open_impl(message: &str) {
+    if std::env::var_os("ZGX_CEF_OPEN_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let elapsed = OPEN_TRACE_EPOCH.get_or_init(Instant::now).elapsed();
+    eprintln!(
+        "[CEF_OPEN +{:.3}ms] {message}",
+        elapsed.as_secs_f64() * 1000.
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -608,7 +627,9 @@ pub(super) fn initialize() -> Result<(), String> {
         if runtime.borrow().is_some() {
             return Ok(());
         }
+        super::cef_open_trace!("RUNTIME_INIT_START");
         *runtime.borrow_mut() = Some(initialize_inner()?);
+        super::cef_open_trace!("RUNTIME_INIT_DONE");
         Ok(())
     })
 }
@@ -781,6 +802,7 @@ pub(super) fn browser_creation_started() -> u64 {
         "CEF browser creation ID was reused"
     );
     super::cef_trace!(&format!("CREATE_START id={id}"));
+    super::cef_open_trace!(&format!("CREATE_START id={id}"));
     id
 }
 

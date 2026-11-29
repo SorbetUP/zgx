@@ -948,6 +948,8 @@ impl WebView {
         // Shown at once (placeholders, address bars), confirmed by the page.
         self.0.state.update(|state| {
             state.url = url.clone();
+            state.loading = true;
+            state.progress = 0.05;
             state.error = None;
         });
         self.run(WebViewCommand::LoadUrl(url));
@@ -1167,6 +1169,34 @@ impl WebView {
             backend.run(command);
         }
         self.0.attached.set(true);
+    }
+    /// The sole URL queued before the native page is created, if navigation
+    /// is the only pending command. A native backend can use this as the
+    /// browser's initial URL and then consume it after browser creation is
+    /// accepted, avoiding an `about:blank` creation followed by a second
+    /// navigation. More complex command sequences are deliberately left
+    /// queued and replayed in order by [`WebView::attach`].
+    #[doc(hidden)]
+    pub fn initial_load_url(&self) -> Option<String> {
+        let queued = self.0.queued.borrow();
+        match queued.as_slice() {
+            [WebViewCommand::LoadUrl(url)] => Some(url.clone()),
+            _ => None,
+        }
+    }
+    /// Consume the pending initial navigation only if it is still the sole
+    /// queued command and still names `url`. Call this only after the native
+    /// browser accepted creation with that URL. Returning `false` means the
+    /// command queue changed and must be replayed normally.
+    #[doc(hidden)]
+    pub fn consume_initial_load_url(&self, url: &str) -> bool {
+        let mut queued = self.0.queued.borrow_mut();
+        if matches!(queued.as_slice(), [WebViewCommand::LoadUrl(queued_url)] if queued_url == url) {
+            queued.clear();
+            true
+        } else {
+            false
+        }
     }
     /// Drop the platform page (it goes once nothing else holds it).
     pub fn detach(&self) -> Option<Rc<dyn WebViewBackend>> {
@@ -1399,6 +1429,66 @@ fn placeholder(content: NativeContent) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct RecordingBackend(RefCell<Vec<String>>);
+
+    impl WebViewBackend for RecordingBackend {
+        fn run(&self, command: WebViewCommand) {
+            self.0.borrow_mut().push(format!("{command:?}"));
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn a_single_initial_navigation_can_be_used_by_native_creation_once() {
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        web.load_url("https://example.test/");
+
+        assert!(
+            web.loading(),
+            "a queued first navigation is loading before CEF mounts"
+        );
+        assert_eq!(
+            web.initial_load_url().as_deref(),
+            Some("https://example.test/")
+        );
+        assert!(!web.consume_initial_load_url("https://other.test/"));
+        assert!(web.consume_initial_load_url("https://example.test/"));
+        assert_eq!(web.initial_load_url(), None);
+
+        let backend = Rc::new(RecordingBackend::default());
+        web.attach(backend.clone());
+        assert!(
+            backend.0.borrow().is_empty(),
+            "the initial URL was already handed to native creation"
+        );
+    }
+
+    #[test]
+    fn complex_initial_commands_stay_queued_in_their_original_order() {
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        web.load_url("https://first.test/");
+        web.set_zoom(1.25);
+        web.load_url("https://second.test/");
+
+        assert_eq!(web.initial_load_url(), None);
+        let backend = Rc::new(RecordingBackend::default());
+        web.attach(backend.clone());
+        assert_eq!(
+            backend.0.borrow().as_slice(),
+            [
+                "LoadUrl(\"https://first.test/\")",
+                "SetZoom(1.25)",
+                "LoadUrl(\"https://second.test/\")",
+            ]
+        );
+    }
 
     #[test]
     fn a_sites_records_are_its_domain_and_those_it_is_under() {

@@ -81,6 +81,9 @@ pub(super) struct RenderState {
     /// of a hidden view skip the CPU copy, and the renderer drops the GPU
     /// texture so hidden pages do not hold video memory.
     pub visible: Rc<Cell<u32>>,
+    /// Whether this page has produced its first visible CEF frame. Used only
+    /// to make opt-in cold-open traces comparable to the GPU upload marker.
+    pub first_visible_paint: Rc<Cell<bool>>,
 }
 
 #[derive(Clone)]
@@ -596,6 +599,9 @@ wrap_render_handler! {
                 drop(frame);
                 return;
             }
+            if !self.state.first_visible_paint.replace(true) {
+                super::cef_open_trace!("FIRST_VISIBLE_ON_PAINT");
+            }
             // Copy only the dirty rects CEF reported (full copy on resize),
             // instead of memcpy-ing the whole frame on every paint.
             frame.blit(pixels, width, height, &paint.dirty_rects);
@@ -631,6 +637,7 @@ wrap_load_handler! {
     impl LoadHandler {
         fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut cef::Frame>, _transition: TransitionType) {
             let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
+            super::cef_open_trace!("MAIN_LOAD_START");
             (self.navigation_started)();
             let url = CefString::from(&frame.url()).to_string();
             let web = self.web.clone();
@@ -666,6 +673,7 @@ wrap_load_handler! {
                 super::runtime::record_visited_origin(&self.origins, origin);
             }
             let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
+            super::cef_open_trace!("MAIN_LOAD_END");
             let url = CefString::from(&frame.url()).to_string();
             let (can_go_back, can_go_forward) = browser
                 .map(|browser| (browser.can_go_back() != 0, browser.can_go_forward() != 0))
@@ -1728,6 +1736,7 @@ pub(super) fn client(
     html_documents: HtmlDocuments,
     origin_title: Option<Rc<dyn Fn(&str)>>,
     visible: Rc<Cell<u32>>,
+    first_visible_paint: Rc<Cell<bool>>,
 ) -> Client {
     let state = RenderState {
         frame,
@@ -1736,6 +1745,7 @@ pub(super) fn client(
         scale,
         invalidate,
         visible,
+        first_visible_paint,
     };
     let render = CEFRenderHandler::new(state, drag_start);
     let find_replies = callbacks.find_replies.clone();

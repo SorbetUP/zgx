@@ -19,6 +19,18 @@ macro_rules! cef_trace {
 }
 pub(crate) use cef_trace;
 
+#[cfg(debug_assertions)]
+macro_rules! cef_open_trace {
+    ($message:expr $(,)?) => {
+        $crate::native_host::cef::runtime::trace_open_impl($message)
+    };
+}
+#[cfg(not(debug_assertions))]
+macro_rules! cef_open_trace {
+    ($message:expr $(,)?) => {};
+}
+pub(crate) use cef_open_trace;
+
 pub(crate) fn page_views(
     dialogs: crate::FileDialogs,
     tasks: crate::TaskSpawner,

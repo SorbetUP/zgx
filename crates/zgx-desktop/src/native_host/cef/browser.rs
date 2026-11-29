@@ -1009,6 +1009,7 @@ pub(super) fn backend(
         // A main page's window title belongs to the app, not to the page.
         None,
         page.visible.clone(),
+        Rc::new(Cell::new(false)),
     );
     let info = WindowInfo {
         windowless_rendering_enabled: 1,
@@ -1024,7 +1025,12 @@ pub(super) fn backend(
         windowless_frame_rate: 60,
         ..Default::default()
     };
-    let url: CefString = "about:blank".into();
+    // If ZGX has only one pending command and it is the initial navigation,
+    // let CEF start directly at that URL. This removes a blank-browser
+    // navigation from the cold path without changing the ordering of more
+    // complex command queues.
+    let initial_url = web.initial_load_url();
+    let url: CefString = initial_url.as_deref().unwrap_or("about:blank").into();
     let mut context = context;
     let mut extra_info = super::bridge::extra_info(web.options());
     let accepted = browser_host_create_browser(
@@ -1042,6 +1048,12 @@ pub(super) fn backend(
         return Err("CEF rejected asynchronous windowless browser creation".into());
     }
     super::cef_trace!(&format!("CEF_CREATE_ACCEPTED id={creation_id}"));
+    super::cef_open_trace!(&format!("CREATE_ACCEPTED id={creation_id}"));
+    if let Some(initial_url) = initial_url.as_deref() {
+        // Browser creation accepted the URL; remove only the exact still-sole
+        // command so `attach()` cannot issue the same navigation again.
+        let _ = web.consume_initial_load_url(initial_url);
+    }
     runtime::schedule_work(0);
     web.attach(Rc::new(CefWebView(page.clone())));
     if runtime::close_race_fixture_enabled() {
@@ -1331,6 +1343,7 @@ pub(super) fn prepare_popup(
         page.html_documents.clone(),
         Some(origin_title),
         page.visible.clone(),
+        Rc::new(Cell::new(false)),
     );
     let content = view(page.clone());
     // Automated CEF fixtures keep the parent window off-screen so they do not
