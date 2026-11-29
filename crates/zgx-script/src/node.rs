@@ -237,8 +237,11 @@ pub(crate) fn install_web(lua: &Lua, ui: &Table, webs: Rc<Webs>) -> mlua::Result
                 (_, id) => id,
             };
             let make = |lua: &Lua, id: Option<&str>| -> mlua::Result<zgx::web_view::WebView> {
+                // Scripts injected at document start are an app-side knob:
+                // a plugin's web view never gets them from its options.
+                let app_vm = plugin.is_none();
                 let mut options: zgx::web_view::WebViewOptions = match &opts {
-                    Some(t) => web_options(t)?,
+                    Some(t) => web_options(t, app_vm)?,
                     None => Default::default(),
                 };
                 if let Some(plugin) = &plugin {
@@ -497,9 +500,32 @@ pub(crate) fn from_json(v: serde_json::Value) -> Value {
     }
 }
 /// A controller's options from a script table.
-fn web_options(table: &Table) -> mlua::Result<zgx::web_view::WebViewOptions> {
-    use zgx::web_view::{WebProfile, WebViewOptions};
+fn web_options(table: &Table, allow_scripts: bool) -> mlua::Result<zgx::web_view::WebViewOptions> {
+    use zgx::web_view::{UserScript, WebProfile, WebViewOptions};
     let defaults = WebViewOptions::default();
+    // `scripts = { { source = "...", main_frame_only = true } }`: injected at
+    // document start, before the page's own scripts. Only the app's own VM may
+    // set them (allow_scripts); a plugin's options never carry scripts.
+    let scripts = if allow_scripts {
+        match table.get::<Option<Vec<Table>>>("scripts")? {
+            Some(list) => list
+                .iter()
+                .filter_map(|entry| {
+                    let source = entry.get::<String>("source").ok()?;
+                    let main_frame_only = entry
+                        .get::<Option<bool>>("main_frame_only")
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false);
+                    Some(UserScript { source, main_frame_only })
+                })
+                .collect()
+            ,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let profile = match table.get::<Option<String>>("profile")?.as_deref() {
         None | Some("default") => WebProfile::Default,
         Some("ephemeral") => WebProfile::Ephemeral,
@@ -523,7 +549,8 @@ fn web_options(table: &Table) -> mlua::Result<zgx::web_view::WebViewOptions> {
         accelerated: table
             .get::<Option<bool>>("accelerated")?
             .unwrap_or(defaults.accelerated),
-        // Scripts and schemes are set from Rust, not from Luau.
+        scripts,
+        // Schemes are set from Rust, not from Luau.
         ..defaults
     })
 }
@@ -6974,7 +7001,11 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, table: Table| {
             env(lua)?.may(crate::Capability::Web, "ui.webview")?;
             let (web, id) = match table.get::<mlua::Value>("web")? {
-                mlua::Value::Nil => (guarded_web(lua, web_options(&table)?, None)?, None),
+                mlua::Value::Nil => {
+                    // an anonymous web view: document-start scripts only for the app's own VM
+                    let app_vm = matches!(*env(lua)?.grants, crate::Grants::All);
+                    (guarded_web(lua, web_options(&table, app_vm)?, None)?, None)
+                }
                 mlua::Value::UserData(ud) => {
                     let web = ud.borrow::<WebUd>()?;
                     (web.0.clone(), web.id().map(str::to_owned))
