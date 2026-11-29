@@ -645,9 +645,13 @@ pub(super) fn request_context(profile: &str, persistent: bool) -> Result<Request
         let runtime = runtime.as_mut().expect("runtime initialized");
         if persistent {
             if let Some(context) = runtime.contexts.get(profile) {
+                super::cef_open_trace!("REQUEST_CONTEXT_CACHE_HIT persistent=true");
                 return Ok(context.clone());
             }
         }
+        super::cef_open_trace!(&format!(
+            "REQUEST_CONTEXT_CREATE_START persistent={persistent}"
+        ));
         let mut settings = RequestContextSettings::default();
         if persistent {
             let root = data_root()?;
@@ -662,6 +666,9 @@ pub(super) fn request_context(profile: &str, persistent: bool) -> Result<Request
             cef::request_context_create_context(Some(&settings), None).ok_or_else(|| {
                 format!("CEF could not create request context for profile `{profile}`")
             })?;
+        super::cef_open_trace!(&format!(
+            "REQUEST_CONTEXT_CREATE_DONE persistent={persistent}"
+        ));
         if persistent {
             runtime.contexts.insert(profile.to_owned(), context.clone());
         }
