@@ -465,6 +465,38 @@ impl<T> Drop for QueueReceiver<T> {
 mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc, sync::atomic::AtomicUsize};
+
+    fn noop_waker() -> Waker {
+        struct Noop;
+        impl Wake for Noop {
+            fn wake(self: Arc<Self>) {}
+        }
+        Waker::from(Arc::new(Noop))
+    }
+    fn poll_once<F: std::future::Future>(fut: &mut F) -> Option<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        match std::pin::Pin::new(fut).poll(&mut cx) {
+            Poll::Ready(v) => Some(v),
+            Poll::Pending => None,
+        }
+    }
+
+    #[test]
+    fn queue_is_fifo_and_never_drops() {
+        let (tx, mut rx) = queue::<u64>(2);
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        assert_eq!(tx.try_send(3), Err(TrySendError::Full(3)), "full queue hands the value back");
+        let mut fut = rx.recv();
+        assert_eq!(poll_once(&mut fut), Some(1), "oldest first");
+        tx.try_send(3).unwrap();
+        assert_eq!(poll_once(&mut fut), Some(2));
+        assert_eq!(poll_once(&mut fut), Some(3));
+        drop(tx);
+        assert_eq!(poll_once(&mut fut), None, "closed and empty ends the stream");
+    }
+
     #[test]
     fn a_panicking_task_goes_and_the_tasks_after_it_still_run() {
         let mut executor = LocalExecutor::new();
