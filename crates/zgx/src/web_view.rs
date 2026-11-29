@@ -1170,33 +1170,58 @@ impl WebView {
         }
         self.0.attached.set(true);
     }
-    /// The sole URL queued before the native page is created, if navigation
-    /// is the only pending command. A native backend can use this as the
-    /// browser's initial URL and then consume it after browser creation is
-    /// accepted, avoiding an `about:blank` creation followed by a second
-    /// navigation. More complex command sequences are deliberately left
-    /// queued and replayed in order by [`WebView::attach`].
+    /// Return the initial navigation only when it is at the head of the
+    /// queue and is followed exclusively by focus/zoom setup. Never move a
+    /// navigation across an earlier command or an evaluation/history action.
     #[doc(hidden)]
     pub fn initial_load_url(&self) -> Option<String> {
         let queued = self.0.queued.borrow();
-        match queued.as_slice() {
-            [WebViewCommand::LoadUrl(url)] => Some(url.clone()),
+        match queued.split_first() {
+            Some((WebViewCommand::LoadUrl(url), tail))
+                if tail.iter().all(|c| {
+                    matches!(c, WebViewCommand::Focus(_) | WebViewCommand::SetZoom(_))
+                }) =>
+            {
+                Some(url.clone())
+            }
             _ => None,
         }
     }
-    /// Consume the pending initial navigation only if it is still the sole
-    /// queued command and still names `url`. Call this only after the native
-    /// browser accepted creation with that URL. Returning `false` means the
-    /// command queue changed and must be replayed normally.
+    /// Consume only the head already accepted by native creation. Commands
+    /// appended since inspection remain in FIFO order for attach().
     #[doc(hidden)]
     pub fn consume_initial_load_url(&self, url: &str) -> bool {
         let mut queued = self.0.queued.borrow_mut();
-        if matches!(queued.as_slice(), [WebViewCommand::LoadUrl(queued_url)] if queued_url == url) {
-            queued.clear();
+        if matches!(queued.first(), Some(WebViewCommand::LoadUrl(queued_url)) if queued_url == url)
+        {
+            queued.remove(0);
             true
         } else {
             false
         }
+    }
+
+    /// Safe diagnostics: never format the command itself (URLs and JS are sensitive).
+    #[doc(hidden)]
+    pub fn queued_command_kinds(&self) -> Vec<&'static str> {
+        self.0
+            .queued
+            .borrow()
+            .iter()
+            .map(|c| match c {
+                WebViewCommand::LoadUrl(_) => "LoadUrl",
+                WebViewCommand::LoadHtml { .. } => "LoadHtml",
+                WebViewCommand::Reload => "Reload",
+                WebViewCommand::Stop => "Stop",
+                WebViewCommand::GoBack => "GoBack",
+                WebViewCommand::GoForward => "GoForward",
+                WebViewCommand::GoToHistory(_) => "GoToHistory",
+                WebViewCommand::Evaluate { .. } => "Evaluate",
+                WebViewCommand::Focus(_) => "Focus",
+                WebViewCommand::OpenDevtools => "OpenDevtools",
+                WebViewCommand::SetZoom(_) => "SetZoom",
+            })
+            .collect()
     }
     /// Drop the platform page (it goes once nothing else holds it).
     pub fn detach(&self) -> Option<Rc<dyn WebViewBackend>> {
@@ -1466,6 +1491,53 @@ mod tests {
         assert!(
             backend.0.borrow().is_empty(),
             "the initial URL was already handed to native creation"
+        );
+    }
+
+    #[test]
+    fn initial_navigation_preserves_focus_zoom_and_late_commands() {
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        web.load_url("https://first.test/");
+        web.focus();
+        web.set_zoom(1.25);
+        assert_eq!(
+            web.initial_load_url().as_deref(),
+            Some("https://first.test/")
+        );
+        assert_eq!(web.queued_command_kinds(), ["LoadUrl", "Focus", "SetZoom"]);
+        web.load_url("https://second.test/"); // appended after inspection
+        assert!(web.consume_initial_load_url("https://first.test/"));
+        let backend = Rc::new(RecordingBackend::default());
+        web.attach(backend.clone());
+        assert_eq!(
+            backend.0.borrow().as_slice(),
+            [
+                "Focus(true)",
+                "SetZoom(1.25)",
+                "LoadUrl(\"https://second.test/\")"
+            ]
+        );
+    }
+
+    #[test]
+    fn initial_navigation_does_not_cross_other_commands() {
+        let runtime = crate::reactive::Runtime::new();
+        let a = WebView::new(&runtime, WebViewOptions::default());
+        a.focus();
+        a.load_url("https://first.test/");
+        assert_eq!(a.initial_load_url(), None);
+        let b = WebView::new(&runtime, WebViewOptions::default());
+        b.load_url("https://first.test/");
+        b.run_js("document.title");
+        assert_eq!(b.initial_load_url(), None);
+        let c = WebView::new(&runtime, WebViewOptions::default());
+        c.load_url("https://first.test/");
+        c.load_url("https://first.test/");
+        assert_eq!(
+            c.initial_load_url(),
+            None,
+            "explicit duplicate loads are not silently erased"
         );
     }
 

@@ -529,7 +529,7 @@ wrap_render_handler! {
             width: i32,
             height: i32,
         ) {
-            if buffer.is_null() {
+            if buffer.is_null() || self.state.visible.get() == 0 {
                 return;
             }
             // Clamp the paint to the surface it belongs to: the view for page

@@ -28,6 +28,9 @@ pub trait Viewport: 'static {
     /// view shown by a renderer on another): drop what was made with the old
     /// one. The next `render` follows.
     fn device_changed(&mut self) {}
+    /// Release painter-owned reconstructible caches at a safe UI point.
+    /// Default preserves the behavior of other viewport implementations.
+    fn release_cached_resources(&mut self) {}
 }
 
 /// What a [`Viewport`] draws a frame with.
@@ -114,6 +117,20 @@ pub fn view(painter: impl Viewport) -> zgx::gpu_view::GpuView {
         viewport: Box::new(painter),
         device: None,
     }))
+}
+
+/// Ask the viewport to drop its own caches without requiring a new render.
+/// Call at a safe UI point, not recursively from a viewport render.
+/// False means this is not a viewport or its painter is currently borrowed.
+pub fn try_release_cached_resources(view: &zgx::gpu_view::GpuView) -> bool {
+    let Some(painter) = view.painter().downcast_ref::<RefCell<Painter>>() else {
+        return false;
+    };
+    let Ok(mut painter) = painter.try_borrow_mut() else {
+        return false;
+    };
+    painter.viewport.release_cached_resources();
+    true
 }
 
 /// A texture for a painter to sample, holding `levels`: RGBA8 pixels, rows
@@ -1178,6 +1195,15 @@ mod tests {
     use super::*;
     use zgx::{compose::prelude::*, widgets::Ui};
 
+    struct ReleaseFlag(Rc<std::cell::Cell<u32>>);
+    impl Viewport for ReleaseFlag {
+        fn render(&mut self, _frame: &mut ViewportFrame<'_>) {}
+
+        fn release_cached_resources(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
     struct Clear;
     impl Viewport for Clear {
         fn render(&mut self, frame: &mut ViewportFrame<'_>) {
@@ -1203,6 +1229,20 @@ mod tests {
         ui.prepare_frame();
         let damage = ui.scene.borrow_mut().flush().damage;
         gpu.render(&ui.scene.borrow(), &damage).unwrap();
+    }
+
+    #[test]
+    fn cached_resources_release_runs_at_a_safe_mutable_borrow() {
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let view = view(ReleaseFlag(calls.clone()));
+        let painter = view.painter().downcast_ref::<RefCell<Painter>>().unwrap();
+        let borrowed = painter.borrow_mut();
+        assert!(!try_release_cached_resources(&view));
+        assert_eq!(calls.get(), 0);
+        drop(borrowed);
+        assert!(try_release_cached_resources(&view));
+        assert_eq!(calls.get(), 1);
+        assert!(!try_release_cached_resources(&zgx::gpu_view::GpuView::new(())));
     }
 
     #[test]

@@ -1059,10 +1059,12 @@ pub(super) fn backend(
         windowless_frame_rate: 60,
         ..Default::default()
     };
-    // If ZGX has only one pending command and it is the initial navigation,
-    // let CEF start directly at that URL. This removes a blank-browser
-    // navigation from the cold path without changing the ordering of more
-    // complex command queues.
+    // Only a leading navigation with an approved setup suffix can be folded
+    // into native creation. All other command sequences keep FIFO semantics.
+    super::cef_open_trace!(&format!(
+        "CREATE_QUEUE id={creation_id} kinds={:?}",
+        web.queued_command_kinds()
+    ));
     let initial_url = web.initial_load_url();
     super::cef_open_trace!(&format!(
         "CREATE_INITIAL_URL present={}",
@@ -1096,8 +1098,8 @@ pub(super) fn backend(
     super::cef_trace!(&format!("CEF_CREATE_ACCEPTED id={creation_id}"));
     super::cef_open_trace!(&format!("CREATE_ACCEPTED id={creation_id}"));
     if let Some(initial_url) = initial_url.as_deref() {
-        // Browser creation accepted the URL; remove only the exact still-sole
-        // command so `attach()` cannot issue the same navigation again.
+        // Browser creation accepted the URL; remove only the matching head,
+        // leaving setup and any later commands for attach().
         let consumed = web.consume_initial_load_url(initial_url);
         super::cef_open_trace!(&format!("CREATE_INITIAL_URL_CONSUMED={consumed}"));
     }
@@ -1477,6 +1479,14 @@ pub(super) fn view(page: Rc<Page>) -> View {
                     super::cef_open_trace!("BROWSER_VISIBILITY hidden=false reason=mount");
                     host.was_hidden(0);
                     host.invalidate(PaintElementType::VIEW);
+                    let popup_visible = mount_page
+                        .popup
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .visible;
+                    if popup_visible {
+                        host.invalidate(PaintElementType::POPUP);
+                    }
                 }
                 handle.retain(Visible(visible_page.clone(), handle.node()));
             })
@@ -1517,14 +1527,33 @@ impl Drop for Visible {
             self.0.node.set(None);
             *self.0.scene.borrow_mut() = Weak::new();
         }
-        if self.0.visible.get() > 0
-            && self.0.visible.get() == 1
-            && let Some(browser) = self.0.browser.borrow().as_ref()
-            && let Some(host) = browser.host()
-        {
+        let before = self.0.visible.get();
+        if before == 0 {
+            return;
+        }
+        self.0.visible.set(before - 1);
+        if before != 1 {
+            return;
+        }
+        // Publish the hidden state before CEF can call back into us.
+        let browser = self.0.browser.borrow().clone();
+        if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
             host.was_hidden(1);
         }
-        self.0.visible.set(self.0.visible.get().saturating_sub(1));
+        // Scene teardown can occur while rendering/dispatch holds borrows.
+        // Use the existing safe-point mechanism and recheck visibility there.
+        let weak = Rc::downgrade(&self.0);
+        zgx::native_view::post(move || {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            if page.visible.get() != 0 {
+                return;
+            }
+            super::rendering::release_hidden_frame_buffers(&page.frame, &page.popup);
+            let released = zgx_gpu::viewport::try_release_cached_resources(&page.gpu);
+            super::cef_open_trace!(&format!("HIDDEN_SURFACE_RELEASE gpu={released}"));
+        });
     }
 }
 

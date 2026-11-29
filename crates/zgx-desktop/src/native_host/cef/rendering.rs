@@ -31,6 +31,16 @@ pub(super) struct Frame {
 pub(super) type SharedFrame = Arc<Mutex<Frame>>;
 
 impl Frame {
+    /// Drop pixels and their allocation; the next paint must copy a full frame.
+    fn release_pixels(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.pixels = Vec::new();
+        self.dirty = Vec::new();
+        self.dirty_full = false;
+        self.consumed = self.revision;
+    }
+
     /// Merge newly reported dirty rects into the pending set: several
     /// `OnPaint` callbacks may arrive before the renderer uploads, and each
     /// one's region must reach the GPU, so they accumulate instead of
@@ -207,6 +217,13 @@ fn log_oversized_paint_once(width: i32, height: i32, bound: (i32, i32)) {
     }
 }
 
+/// Release only pixel allocations on hide; preserve native popup geometry
+/// and visibility so a remount can request another popup paint if necessary.
+pub(super) fn release_hidden_frame_buffers(frame: &SharedFrame, popup: &SharedPopup) {
+    frame.lock().unwrap_or_else(|p| p.into_inner()).release_pixels();
+    popup.lock().unwrap_or_else(|p| p.into_inner()).frame.release_pixels();
+}
+
 /// Release the CPU-side copies as soon as CEF confirms that a browser is
 /// closed. A viewport may briefly outlive its browser while ZGX tears down the
 /// scene, so dropping only the browser handle is not enough to release these
@@ -285,6 +302,26 @@ struct Blit {
 
 impl Viewport for Painter {
     fn render(&mut self, frame: &mut ViewportFrame<'_>) {
+        // A late render of an unmounted page must not reallocate caches.
+        if self.visible.get() == 0 {
+            self.release_cached_resources();
+            let _pass = frame
+                .encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("CEF hidden page"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: frame.target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            return;
+        }
         let size = (frame.size.0.max(1), frame.size.1.max(1));
         self.size = size;
         let scale = frame.scale.max(0.01);
@@ -327,16 +364,7 @@ impl Viewport for Painter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let source_size = (shared.width, shared.height);
-        // A hidden view holds no GPU texture: drop it and swallow the frame
-        // so hidden pages release their video memory.
-        let hidden = self.visible.get() == 0;
-        if hidden {
-            blit.texture = None;
-            shared.consumed = shared.revision;
-            shared.dirty.clear();
-            shared.dirty_full = false;
-        }
-        if !hidden && source_size.0 > 0 && source_size.1 > 0 && shared.revision != shared.consumed {
+        if source_size.0 > 0 && source_size.1 > 0 && shared.revision != shared.consumed {
             let first_upload = !self.first_frame_uploaded;
             if first_upload {
                 super::cef_open_trace!(&format!(
@@ -455,7 +483,10 @@ impl Viewport for Painter {
                 }
                 if !self.first_frame_uploaded {
                     self.first_frame_uploaded = true;
-                    super::cef_open_trace!(&format!("FIRST_FRAME_GPU_UPLOAD_RECORDED id={}", self.trace_id));
+                    super::cef_open_trace!(&format!(
+                        "FIRST_FRAME_GPU_UPLOAD_RECORDED id={}",
+                        self.trace_id
+                    ));
                 }
             }
             // `take_pending` already marked the frame consumed.
@@ -572,6 +603,13 @@ impl Viewport for Painter {
         }
     }
 
+    fn release_cached_resources(&mut self) {
+        // Drop painter-owned textures, bind groups and staging capacity.
+        // wgpu retains any resources still in flight until safe to free.
+        self.gpu = None;
+        self.popup_gpu = None;
+    }
+
     fn device_changed(&mut self) {
         self.gpu = None;
         self.popup_gpu = None;
@@ -685,6 +723,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn released_frame_rebuilds_every_pixel_even_on_partial_damage() {
+        let mut frame = Frame::default();
+        frame.blit(&[7; 16], 2, 2, &[]);
+        frame.revision = 8;
+        frame.release_pixels();
+        assert_eq!(frame.pixels.capacity(), 0);
+        assert_eq!(frame.dirty.capacity(), 0);
+        assert_eq!(frame.consumed, 8);
+        let dirty = [Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        }];
+        frame.note_dirty(&dirty);
+        frame.blit(&[9; 16], 2, 2, &dirty);
+        assert_eq!(frame.pixels, vec![9; 16]);
+    }
+
+    #[test]
     fn paints_are_clamped_to_the_surface_and_oversized_ones_dropped() {
         let bound = (100, 80);
         let paint = clamp_paint(
@@ -781,6 +839,50 @@ mod tests {
     }
 
     #[test]
+    fn hiding_releases_frame_allocations_but_keeps_popup_state_for_remount() {
+        let frame = Arc::new(Mutex::new(Frame {
+            width: 2,
+            height: 2,
+            pixels: vec![7; 16],
+            dirty: vec![Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+            dirty_full: false,
+            revision: 3,
+            consumed: 2,
+        }));
+        let popup = Arc::new(Mutex::new(PopupFrame {
+            frame: Frame {
+                width: 1,
+                height: 1,
+                pixels: vec![9; 4],
+                dirty: Vec::new(),
+                dirty_full: false,
+                revision: 5,
+                consumed: 4,
+            },
+            rect: (3, 4, 1, 1),
+            visible: true,
+        }));
+
+        release_hidden_frame_buffers(&frame, &popup);
+
+        let frame = frame.lock().unwrap();
+        assert_eq!((frame.width, frame.height), (0, 0));
+        assert_eq!(frame.pixels.capacity(), 0);
+        assert_eq!(frame.dirty.capacity(), 0);
+        assert_eq!(frame.consumed, frame.revision);
+        drop(frame);
+        let popup = popup.lock().unwrap();
+        assert_eq!(popup.frame.pixels.capacity(), 0);
+        assert_eq!(popup.rect, (3, 4, 1, 1));
+        assert!(popup.visible);
+    }
+
+    #[test]
     fn dirty_union_boxes_and_clips_the_changed_region() {
         let rect = |x, y, w, h| Rect {
             x,
@@ -854,6 +956,7 @@ mod tests {
             Arc::new(Mutex::new(1.)),
             Rc::new(RefCell::new(None)),
             Rc::new(Cell::new(1)),
+            0,
         );
         // Simulate device loss after the current page and popup frames were
         // already consumed. They must be re-uploaded without a new CEF paint.
