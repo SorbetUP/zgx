@@ -7,6 +7,10 @@ use std::{
 
 use zgx_gpu::viewport::{Viewport, ViewportFrame};
 
+/// Cap on the pending dirty-rect list; beyond it the whole frame is
+/// re-uploaded instead of tracking hundreds of rects.
+const MAX_PENDING_DIRTY: usize = 128;
+
 /// One bounded CEF frame slot. New paints replace frames the renderer has
 /// not consumed yet; CEF's callback buffer is copied before returning.
 #[derive(Default)]
@@ -14,9 +18,12 @@ pub(super) struct Frame {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
-    /// Dirty rects of the last paint (clamped to the surface). Empty means
-    /// the whole frame changed. Used to upload only the changed region.
+    /// Dirty rects accumulated since the last GPU upload (clamped to the
+    /// surface). Used to upload only the changed region.
     pub dirty: Vec<Rect>,
+    /// Set when a full-frame upload is pending (CEF reported an empty dirty
+    /// list, or the pending list overflowed its cap).
+    pub dirty_full: bool,
     pub revision: u64,
     pub consumed: u64,
 }
@@ -24,12 +31,45 @@ pub(super) struct Frame {
 pub(super) type SharedFrame = Arc<Mutex<Frame>>;
 
 impl Frame {
+    /// Merge newly reported dirty rects into the pending set: several
+    /// `OnPaint` callbacks may arrive before the renderer uploads, and each
+    /// one's region must reach the GPU, so they accumulate instead of
+    /// replacing each other. An empty `rects` (CEF's "everything changed")
+    /// makes the pending set "full" (empty list). The list is capped: past
+    /// the cap, fall back to a full upload.
+    pub(super) fn note_dirty(&mut self, rects: &[Rect]) {
+        if rects.is_empty() {
+            // CEF's "everything changed": a full upload is pending.
+            self.dirty_full = true;
+            self.dirty.clear();
+            return;
+        }
+        if self.dirty_full {
+            return; // already full
+        }
+        self.dirty.extend_from_slice(rects);
+        if self.dirty.len() >= MAX_PENDING_DIRTY {
+            self.dirty.clear();
+            self.dirty_full = true;
+        }
+    }
+    /// Take the pending dirty state for a GPU upload and mark the frame
+    /// consumed: the next paint starts a fresh pending set. Returns `None`
+    /// when a full-frame upload is pending.
+    pub(super) fn take_pending(&mut self) -> Option<Vec<Rect>> {
+        self.consumed = self.revision;
+        let full = std::mem::replace(&mut self.dirty_full, false);
+        let rects = std::mem::take(&mut self.dirty);
+        if full { None } else { Some(rects) }
+    }
     /// Copy a CEF paint buffer into the staging frame. When the size is
     /// unchanged, only the dirty rects CEF reported are copied row by row,
     /// so a small damage (a blinking caret, a scroll) costs a fraction of
     /// the full-frame memcpy. A size change reallocates the staging buffer
-    /// and copies everything once. An empty dirty list means the whole
-    /// frame changed.
+    /// and copies everything once — detected by the dimensions themselves,
+    /// not only the buffer length, since two surfaces with the same pixel
+    /// count but different shape (100x50 vs 50x100) have different row
+    /// layouts. An empty dirty list means the whole frame changed.
     pub(super) fn blit(&mut self, src: &[u8], width: u32, height: u32, dirty: &[Rect]) {
         let Some(length) = (width as usize)
             .checked_mul(height as usize)
@@ -40,9 +80,10 @@ impl Frame {
         if src.len() < length {
             return;
         }
+        let resized = self.width != width || self.height != height;
         self.width = width;
         self.height = height;
-        if self.pixels.len() != length {
+        if resized || self.pixels.len() != length {
             self.pixels.clear();
             self.pixels.extend_from_slice(&src[..length]);
             return;
@@ -175,12 +216,16 @@ pub(super) fn release_frame_buffers(frame: &SharedFrame, popup: &SharedPopup) {
         frame.width = 0;
         frame.height = 0;
         frame.pixels = Vec::new();
+        frame.dirty.clear();
+        frame.dirty_full = false;
         frame.consumed = frame.revision;
     }
     if let Ok(mut popup) = popup.lock() {
         popup.frame.width = 0;
         popup.frame.height = 0;
         popup.frame.pixels = Vec::new();
+        popup.frame.dirty.clear();
+        popup.frame.dirty_full = false;
         popup.frame.consumed = popup.frame.revision;
         popup.rect = (0, 0, 0, 0);
         popup.visible = false;
@@ -228,6 +273,9 @@ struct Blit {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     texture: Option<(wgpu::Texture, wgpu::BindGroup, (u32, u32))>,
+    /// Reused staging buffer for partial (dirty-region) uploads: resized in
+    /// place instead of allocating a fresh vec per upload.
+    staging: Vec<u8>,
 }
 
 impl Viewport for Painter {
@@ -280,12 +328,18 @@ impl Viewport for Painter {
         if hidden {
             blit.texture = None;
             shared.consumed = shared.revision;
+            shared.dirty.clear();
+            shared.dirty_full = false;
         }
         if !hidden && source_size.0 > 0 && source_size.1 > 0 && shared.revision != shared.consumed {
             let fresh = blit
                 .texture
                 .as_ref()
                 .is_none_or(|(_, _, at)| *at != source_size);
+            // Take the pending dirty rects now: they are consumed by this
+            // upload (or dropped if there is no texture), and the next paint
+            // starts a fresh pending set.
+            let pending = shared.take_pending();
             if fresh {
                 let texture = frame.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("CEF page BGRA"),
@@ -318,17 +372,27 @@ impl Viewport for Painter {
                 });
                 blit.texture = Some((texture, bind, source_size));
             }
-            if let Some((texture, _, _)) = &blit.texture {
+            // A freshly created texture is uninitialized: always upload the
+            // whole frame into it, never a dirty region of it.
+            let region = if fresh {
+                None
+            } else {
+                pending.as_deref().and_then(|rects| dirty_union(rects, source_size))
+            };
+            let Blit {
+                texture, staging, ..
+            } = blit;
+            if let Some((texture, _, _)) = texture {
                 // CEF returns tightly packed premultiplied BGRA pixels.
                 // Upload only the dirty region when it is much smaller than
                 // the whole frame: write_texture needs a 256-byte-aligned row
                 // pitch, so the region is staged into a pitched buffer.
                 let full = source_size.0 as u64 * source_size.1 as u64;
-                let region = dirty_union(&shared.dirty, source_size);
                 let region_area = region.map_or(full, |r| r.2 as u64 * r.3 as u64);
                 if let Some((rx, ry, rw, rh)) = region.filter(|_| region_area * 10 < full * 6) {
                     let pitch = (rw as usize * 4 + 255) & !255;
-                    let mut staging = vec![0u8; pitch * rh as usize];
+                    staging.clear();
+                    staging.resize(pitch * rh as usize, 0);
                     for row in 0..rh as usize {
                         let src = ((ry as usize + row) * source_size.0 as usize + rx as usize) * 4;
                         let dst = row * pitch;
@@ -342,7 +406,7 @@ impl Viewport for Painter {
                             origin: wgpu::Origin3d { x: rx, y: ry, z: 0 },
                             aspect: wgpu::TextureAspect::All,
                         },
-                        &staging,
+                        staging,
                         wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(pitch as u32),
@@ -376,7 +440,7 @@ impl Viewport for Painter {
                     );
                 }
             }
-            shared.consumed = shared.revision;
+            // `take_pending` already marked the frame consumed.
         }
         drop(shared);
         let mut popup = self
@@ -499,6 +563,9 @@ impl Viewport for Painter {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             frame.consumed = frame.revision.wrapping_sub(1);
+            // Full re-upload into the recreated texture.
+            frame.dirty.clear();
+            frame.dirty_full = true;
         }
         {
             let mut popup = self
@@ -506,6 +573,8 @@ impl Viewport for Painter {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             popup.frame.consumed = popup.frame.revision.wrapping_sub(1);
+            popup.frame.dirty.clear();
+            popup.frame.dirty_full = true;
         }
     }
 }
@@ -588,6 +657,7 @@ impl Blit {
             layout,
             sampler,
             texture: None,
+            staging: Vec::new(),
         }
     }
 }
@@ -659,6 +729,7 @@ mod tests {
             revision: 4,
             consumed: 3,
             dirty: Vec::new(),
+            dirty_full: false,
         }));
         let popup = Arc::new(Mutex::new(PopupFrame {
             frame: Frame {
@@ -668,6 +739,7 @@ mod tests {
                 revision: 2,
                 consumed: 1,
                 dirty: Vec::new(),
+                dirty_full: false,
             },
             rect: (10, 12, 8, 8),
             visible: true,
@@ -742,6 +814,7 @@ mod tests {
             revision: 1,
             consumed: 1,
             dirty: Vec::new(),
+            dirty_full: false,
         }));
         let popup = Arc::new(Mutex::new(PopupFrame {
             frame: Frame {
@@ -751,6 +824,7 @@ mod tests {
                 revision: 1,
                 consumed: 1,
                 dirty: Vec::new(),
+                dirty_full: false,
             },
             rect: (1, 0, 1, 1),
             visible: true,
@@ -847,5 +921,113 @@ mod tests {
         );
         assert_eq!(pixels[2], [0, 0, 255, 255], "bottom-left CEF pixel");
         assert_eq!(pixels[3], [255, 255, 255, 255], "bottom-right CEF pixel");
+    }
+}
+
+#[cfg(test)]
+mod frame_dirty_tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+    }
+
+    /// Two OnPaint callbacks before one GPU render: both regions must stay
+    /// pending (the old `clone_from` dropped the first one, leaving a stale
+    /// area on the GPU texture).
+    #[test]
+    fn dirty_rects_accumulate_across_paints_until_consumed() {
+        let mut frame = Frame::default();
+        frame.revision = 1;
+        frame.note_dirty(&[rect(0, 0, 10, 10)]);
+        frame.note_dirty(&[rect(50, 50, 10, 10)]);
+        assert_eq!(frame.dirty.len(), 2);
+        assert!(!frame.dirty_full);
+        // The renderer consumes the frame: pending set resets.
+        let pending = frame.take_pending();
+        assert_eq!(pending.as_ref().map(Vec::len), Some(2));
+        assert!(frame.dirty.is_empty());
+        assert!(!frame.dirty_full);
+        assert_eq!(frame.consumed, frame.revision);
+        // Next paint starts fresh.
+        frame.note_dirty(&[rect(20, 20, 5, 5)]);
+        assert_eq!(frame.dirty.len(), 1);
+    }
+
+    /// A full-frame paint (empty dirty list) resets the pending set to
+    /// "everything", and a full pending set is not narrowed by later rects.
+    #[test]
+    fn full_paint_means_whole_frame_and_stays_full() {
+        let mut frame = Frame::default();
+        frame.note_dirty(&[rect(0, 0, 10, 10)]);
+        frame.note_dirty(&[]); // CEF: whole frame changed
+        assert!(frame.dirty_full, "full-frame paint sets the full flag");
+        assert!(frame.dirty.is_empty());
+        frame.note_dirty(&[rect(5, 5, 5, 5)]);
+        assert!(frame.dirty_full, "still full, not narrowed");
+        assert!(frame.take_pending().is_none(), "None = upload the whole frame");
+    }
+
+    /// Past the cap, fall back to a full upload instead of a huge rect list.
+    #[test]
+    fn pending_dirty_list_is_capped_to_full_upload() {
+        let mut frame = Frame::default();
+        for i in 0..(MAX_PENDING_DIRTY + 10) {
+            frame.note_dirty(&[rect(i as i32, 0, 1, 1)]);
+        }
+        assert!(frame.dirty_full, "capped pending set collapses to full");
+        assert!(frame.take_pending().is_none());
+    }
+
+    /// Same pixel count, different shape (100x50 -> 50x100): the row layout
+    /// changes, so the blit must copy everything, not just dirty rows into a
+    /// buffer of the same length.
+    #[test]
+    fn blit_full_copies_when_shape_changes_with_same_pixel_count() {
+        let mut frame = Frame::default();
+        let w1 = 100u32;
+        let h1 = 50u32;
+        let src1 = vec![7u8; (w1 * h1 * 4) as usize];
+        frame.blit(&src1, w1, h1, &[]);
+        assert_eq!(frame.pixels, src1);
+        // Rotate the surface: same pixel count, different width/height.
+        let w2 = 50u32;
+        let h2 = 100u32;
+        let src2 = vec![9u8; (w2 * h2 * 4) as usize];
+        frame.blit(&src2, w2, h2, &[rect(0, 0, 5, 5)]); // small dirty on purpose
+        assert_eq!(frame.width, w2);
+        assert_eq!(frame.height, h2);
+        assert_eq!(
+            frame.pixels, src2,
+            "shape change must trigger a full copy even with identical pixel count"
+        );
+    }
+
+    /// Unchanged shape: only the dirty rows are copied.
+    #[test]
+    fn blit_copies_only_dirty_rows_when_shape_is_unchanged() {
+        let mut frame = Frame::default();
+        let (w, h) = (10u32, 10u32);
+        frame.blit(&vec![1u8; (w * h * 4) as usize], w, h, &[]);
+        let mut src = vec![2u8; (w * h * 4) as usize];
+        // dirty row 3 only, first 4 pixels
+        for i in 0..16 {
+            src[3 * w as usize * 4 + i] = 9;
+        }
+        frame.blit(&src, w, h, &[rect(0, 3, 4, 1)]);
+        for row in 0..h as usize {
+            for byte in 0..(w as usize * 4) {
+                let idx = row * w as usize * 4 + byte;
+                // Only the dirty region is copied; the rest keeps the
+                // previous frame's pixels (1).
+                let expected = if row == 3 && byte < 16 { 9 } else { 1 };
+                assert_eq!(frame.pixels[idx], expected, "pixel at row {row} byte {byte}");
+            }
+        }
     }
 }

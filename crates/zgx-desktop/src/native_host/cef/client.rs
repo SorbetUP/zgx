@@ -578,14 +578,19 @@ wrap_render_handler! {
                 return;
             }
             let mut frame = self.state.frame.lock().unwrap_or_else(|poison| poison.into_inner());
-            frame.width = width;
-            frame.height = height;
-            frame.dirty.clone_from(&paint.dirty_rects);
+            // Accumulate this paint's dirty rects into the pending set: a
+            // previous OnPaint's region may not have been uploaded to the GPU
+            // yet, and losing it would leave a stale area on screen.
+            frame.note_dirty(&paint.dirty_rects);
             // A hidden view is not drawn: skip the CPU copy entirely and mark
             // the frame consumed so the renderer neither uploads it nor keeps
             // a GPU texture alive for it.
             if self.state.visible.get() == 0 {
+                frame.width = width;
+                frame.height = height;
                 frame.pixels.clear();
+                frame.dirty.clear();
+                frame.dirty_full = false;
                 frame.revision = frame.revision.wrapping_add(1);
                 frame.consumed = frame.revision;
                 drop(frame);
