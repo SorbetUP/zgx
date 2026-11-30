@@ -388,7 +388,11 @@ fn open_trace_message_enabled(mode: &str, message: &str) -> bool {
         let late_us = dispatch
             .split_whitespace()
             .find_map(|field| field.strip_prefix("deadline_delta_us=")?.parse::<i128>().ok());
-        return late_us.is_some_and(|delta| delta <= -1_000);
+        // Ordinary frame/event-loop jitter is frequent and logging it makes
+        // the diagnostic itself dominate CPU, stderr and disk I/O. Keep only
+        // genuinely missed scheduling deadlines in milestone mode; the
+        // bounded diagnostic ring retains the full event stream separately.
+        return late_us.is_some_and(|delta| delta <= -20_000);
     }
     true
 }
@@ -1692,9 +1696,13 @@ mod tests {
             "milestones",
             "PUMP_ZGX_DISPATCH sequence=7 action=PumpNow deadline_delta_us=-500"
         ));
-        assert!(super::open_trace_message_enabled(
+        assert!(!super::open_trace_message_enabled(
             "milestones",
             "PUMP_ZGX_DISPATCH sequence=7 action=PumpNow deadline_delta_us=-1500"
+        ));
+        assert!(super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_ZGX_DISPATCH sequence=7 action=PumpNow deadline_delta_us=-20000"
         ));
         assert!(super::open_trace_message_enabled(
             "milestones",
