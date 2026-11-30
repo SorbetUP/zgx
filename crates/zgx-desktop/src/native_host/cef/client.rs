@@ -501,14 +501,12 @@ wrap_render_handler! {
         }
 
         fn on_popup_show(&self, _browser: Option<&mut Browser>, show: i32) {
-            let mut popup = self.state.popup.lock().unwrap_or_else(|poison| poison.into_inner());
-            popup.visible = show != 0;
-            if !popup.visible {
-                popup.frame.width = 0;
-                popup.frame.height = 0;
-                popup.frame.pixels.clear();
+            if show == 0 {
+                super::rendering::hide_popup_frame(&self.state.popup);
+            } else {
+                let mut popup = self.state.popup.lock().unwrap_or_else(|poison| poison.into_inner());
+                popup.visible = true;
             }
-            drop(popup);
             (self.state.invalidate)();
         }
 
@@ -575,11 +573,15 @@ wrap_render_handler! {
             // CEF owns `buffer`; copy it before returning from this callback.
             let pixels = unsafe { std::slice::from_raw_parts(buffer, length) };
             if kind == PaintElementType::POPUP {
-                let mut popup = self.state.popup.lock().unwrap_or_else(|poison| poison.into_inner());
-                popup.frame.blit(pixels, width, height, &paint.dirty_rects);
-                popup.frame.revision = popup.frame.revision.wrapping_add(1);
-                drop(popup);
-                (self.state.invalidate)();
+                if super::rendering::store_popup_frame(
+                    &self.state.popup,
+                    pixels,
+                    width,
+                    height,
+                    &paint.dirty_rects,
+                ) {
+                    (self.state.invalidate)();
+                }
                 return;
             }
             if kind != PaintElementType::VIEW {
@@ -594,11 +596,7 @@ wrap_render_handler! {
             // the frame consumed so the renderer neither uploads it nor keeps
             // a GPU texture alive for it.
             if self.state.visible.get() == 0 {
-                frame.width = width;
-                frame.height = height;
-                frame.pixels.clear();
-                frame.dirty.clear();
-                frame.dirty_full = false;
+                frame.release_pixels();
                 frame.revision = frame.revision.wrapping_add(1);
                 frame.consumed = frame.revision;
                 drop(frame);

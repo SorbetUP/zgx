@@ -32,7 +32,7 @@ pub(super) type SharedFrame = Arc<Mutex<Frame>>;
 
 impl Frame {
     /// Drop pixels and their allocation; the next paint must copy a full frame.
-    fn release_pixels(&mut self) {
+    pub(super) fn release_pixels(&mut self) {
         self.width = 0;
         self.height = 0;
         self.pixels = Vec::new();
@@ -220,8 +220,53 @@ fn log_oversized_paint_once(width: i32, height: i32, bound: (i32, i32)) {
 /// Release only pixel allocations on hide; preserve native popup geometry
 /// and visibility so a remount can request another popup paint if necessary.
 pub(super) fn release_hidden_frame_buffers(frame: &SharedFrame, popup: &SharedPopup) {
-    frame.lock().unwrap_or_else(|p| p.into_inner()).release_pixels();
-    popup.lock().unwrap_or_else(|p| p.into_inner()).frame.release_pixels();
+    frame
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .release_pixels();
+    popup
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .frame
+        .release_pixels();
+}
+
+/// Drop a closed OSR popup's pixel allocation while preserving its last rect.
+/// The rect can be reused by CEF when it reports the next popup size.
+pub(super) fn hide_popup_frame(popup: &SharedPopup) {
+    let mut popup = popup.lock().unwrap_or_else(|p| p.into_inner());
+    popup.visible = false;
+    popup.frame.release_pixels();
+}
+
+/// Copy an OSR popup frame only while that popup is still visible. A paint
+/// callback queued just before `on_popup_show(false)` must not recreate the
+/// CPU allocation after the close callback released it.
+pub(super) fn store_popup_frame(
+    popup: &SharedPopup,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    dirty: &[Rect],
+) -> bool {
+    let mut popup = popup.lock().unwrap_or_else(|p| p.into_inner());
+    if !popup.visible {
+        return false;
+    }
+    popup.frame.note_dirty(dirty);
+    popup.frame.blit(pixels, width, height, dirty);
+    popup.frame.revision = popup.frame.revision.wrapping_add(1);
+    true
+}
+
+#[cfg(test)]
+fn popup_hidden(popup: &SharedPopup) -> bool {
+    let popup = popup.lock().unwrap_or_else(|p| p.into_inner());
+    !popup.visible
+        && popup.frame.width == 0
+        && popup.frame.height == 0
+        && popup.frame.pixels.capacity() == 0
+        && popup.frame.consumed == popup.frame.revision
 }
 
 /// Release the CPU-side copies as soon as CEF confirms that a browser is
@@ -230,20 +275,10 @@ pub(super) fn release_hidden_frame_buffers(frame: &SharedFrame, popup: &SharedPo
 /// potentially large allocations promptly.
 pub(super) fn release_frame_buffers(frame: &SharedFrame, popup: &SharedPopup) {
     if let Ok(mut frame) = frame.lock() {
-        frame.width = 0;
-        frame.height = 0;
-        frame.pixels = Vec::new();
-        frame.dirty.clear();
-        frame.dirty_full = false;
-        frame.consumed = frame.revision;
+        frame.release_pixels();
     }
     if let Ok(mut popup) = popup.lock() {
-        popup.frame.width = 0;
-        popup.frame.height = 0;
-        popup.frame.pixels = Vec::new();
-        popup.frame.dirty.clear();
-        popup.frame.dirty_full = false;
-        popup.frame.consumed = popup.frame.revision;
+        popup.frame.release_pixels();
         popup.rect = (0, 0, 0, 0);
         popup.visible = false;
     }
@@ -381,10 +416,6 @@ impl Viewport for Painter {
         let blit = match &mut self.gpu {
             Some(blit) if blit.format == frame.format => blit,
             _ => self.gpu.insert(Blit::new(frame.device, frame.format)),
-        };
-        let popup_blit = match &mut self.popup_gpu {
-            Some(blit) if blit.format == frame.format => blit,
-            _ => self.popup_gpu.insert(Blit::new(frame.device, frame.format)),
         };
         let mut shared = self
             .frame
@@ -537,68 +568,83 @@ impl Viewport for Painter {
             && popup.frame.width > 0
             && popup.frame.height > 0;
         let popup_size = (popup.frame.width, popup.frame.height);
-        if popup_visible && popup.frame.revision != popup.frame.consumed {
-            let fresh = popup_blit
-                .texture
-                .as_ref()
-                .is_none_or(|(_, _, at)| *at != popup_size);
-            if fresh {
-                let texture = frame.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("CEF popup BGRA"),
-                    size: wgpu::Extent3d {
-                        width: popup_size.0,
-                        height: popup_size.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Bgra8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                let view = texture.create_view(&Default::default());
-                let bind = frame.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("CEF popup BGRA"),
-                    layout: &popup_blit.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
+        if popup_visible {
+            let popup_blit = match &mut self.popup_gpu {
+                Some(blit) if blit.format == frame.format => blit,
+                _ => self.popup_gpu.insert(Blit::new(frame.device, frame.format)),
+            };
+            if popup.frame.revision != popup.frame.consumed {
+                let fresh = popup_blit
+                    .texture
+                    .as_ref()
+                    .is_none_or(|(_, _, at)| *at != popup_size);
+                if fresh {
+                    let texture = frame.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("CEF popup BGRA"),
+                        size: wgpu::Extent3d {
+                            width: popup_size.0,
+                            height: popup_size.1,
+                            depth_or_array_layers: 1,
                         },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&popup_blit.sampler),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Bgra8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    let view = texture.create_view(&Default::default());
+                    let bind = frame.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("CEF popup BGRA"),
+                        layout: &popup_blit.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&popup_blit.sampler),
+                            },
+                        ],
+                    });
+                    popup_blit.texture = Some((texture, bind, popup_size));
+                }
+                if let Some((texture, _, _)) = &popup_blit.texture {
+                    frame.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
                         },
-                    ],
-                });
-                popup_blit.texture = Some((texture, bind, popup_size));
+                        &popup.frame.pixels,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(popup_size.0 * 4),
+                            rows_per_image: Some(popup_size.1),
+                        },
+                        wgpu::Extent3d {
+                            width: popup_size.0,
+                            height: popup_size.1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                popup.frame.consumed = popup.frame.revision;
             }
-            if let Some((texture, _, _)) = &popup_blit.texture {
-                frame.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &popup.frame.pixels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(popup_size.0 * 4),
-                        rows_per_image: Some(popup_size.1),
-                    },
-                    wgpu::Extent3d {
-                        width: popup_size.0,
-                        height: popup_size.1,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            popup.frame.consumed = popup.frame.revision;
+        } else {
+            // Dropdown surfaces are short lived; do not retain a GPU texture
+            // or its staging capacity after CEF closes the popup.
+            self.popup_gpu = None;
         }
         let popup_rect = popup.rect;
         drop(popup);
+        let popup_bind = self.popup_gpu.as_ref().and_then(|blit| {
+            blit.texture
+                .as_ref()
+                .map(|(_, bind, _)| (&blit.pipeline, bind))
+        });
         let mut pass = frame
             .encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -619,7 +665,7 @@ impl Viewport for Painter {
             pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
         }
-        if popup_visible && let Some((_, bind, _)) = &popup_blit.texture {
+        if popup_visible && let Some((pipeline, bind)) = popup_bind {
             let scale = scale.max(0.01);
             let x = (popup_rect.0 as f32 * scale).max(0.0);
             let y = (popup_rect.1 as f32 * scale).max(0.0);
@@ -632,7 +678,7 @@ impl Viewport for Painter {
                 width.ceil() as u32,
                 height.ceil() as u32,
             );
-            pass.set_pipeline(&popup_blit.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -918,6 +964,64 @@ mod tests {
     }
 
     #[test]
+    fn closing_popup_releases_cpu_pixels_and_reopen_requires_a_full_frame() {
+        let popup = Arc::new(Mutex::new(PopupFrame {
+            frame: Frame {
+                width: 2,
+                height: 2,
+                pixels: vec![9; 16],
+                dirty: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                }],
+                dirty_full: false,
+                revision: 4,
+                consumed: 3,
+            },
+            rect: (12, 34, 2, 2),
+            visible: true,
+        }));
+
+        hide_popup_frame(&popup);
+        assert!(popup_hidden(&popup));
+        assert!(!store_popup_frame(
+            &popup,
+            &[9; 16],
+            2,
+            2,
+            &[Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            }],
+        ));
+        assert!(
+            popup_hidden(&popup),
+            "late paints must not reallocate a hidden popup"
+        );
+        {
+            let popup = popup.lock().unwrap();
+            assert_eq!(popup.rect, (12, 34, 2, 2));
+        }
+
+        let pixels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        {
+            let mut popup = popup.lock().unwrap();
+            popup.visible = true;
+        }
+        assert!(store_popup_frame(&popup, &pixels, 2, 2, &[]));
+        {
+            let popup = popup.lock().unwrap();
+            assert_eq!(popup.frame.pixels, pixels);
+            assert!(popup.frame.dirty_full);
+            assert_ne!(popup.frame.revision, popup.frame.consumed);
+        }
+    }
+
+    #[test]
     fn dirty_union_boxes_and_clips_the_changed_region() {
         let rect = |x, y, w, h| Rect {
             x,
@@ -1127,7 +1231,10 @@ mod frame_dirty_tests {
         assert!(frame.dirty.is_empty());
         frame.note_dirty(&[rect(5, 5, 5, 5)]);
         assert!(frame.dirty_full, "still full, not narrowed");
-        assert!(frame.take_pending().is_none(), "None = upload the whole frame");
+        assert!(
+            frame.take_pending().is_none(),
+            "None = upload the whole frame"
+        );
     }
 
     /// Past the cap, fall back to a full upload instead of a huge rect list.
@@ -1183,7 +1290,10 @@ mod frame_dirty_tests {
                 // Only the dirty region is copied; the rest keeps the
                 // previous frame's pixels (1).
                 let expected = if row == 3 && byte < 16 { 9 } else { 1 };
-                assert_eq!(frame.pixels[idx], expected, "pixel at row {row} byte {byte}");
+                assert_eq!(
+                    frame.pixels[idx], expected,
+                    "pixel at row {row} byte {byte}"
+                );
             }
         }
     }
