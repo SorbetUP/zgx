@@ -177,7 +177,22 @@ fn open_trace_message_enabled(mode: &str, message: &str) -> bool {
             .split_whitespace()
             .next()
             .and_then(|s| s.parse::<u64>().ok());
-        return millis.is_some_and(|millis| millis > 0);
+        return millis.is_some_and(|millis| millis > 0 && millis != 33);
+    }
+    if let Some(delay) = message.strip_prefix("PUMP_ZGX_ENQUEUE ") {
+        let millis = delay
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("delay_ms=")?.parse::<u64>().ok());
+        return millis.is_some_and(|millis| millis > 0 && millis != 33);
+    }
+    if message.starts_with("PUMP_EVENT_DELIVER ") {
+        return false;
+    }
+    if let Some(dispatch) = message.strip_prefix("PUMP_ZGX_DISPATCH ") {
+        let late_us = dispatch
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("deadline_delta_us=")?.parse::<i128>().ok());
+        return late_us.is_some_and(|delta| delta <= -1_000);
     }
     true
 }
@@ -1343,6 +1358,30 @@ mod tests {
         assert!(super::open_trace_message_enabled(
             "milestones",
             "PUMP_CEF_REQUEST delay_ms=12 pid=42"
+        ));
+        assert!(!super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_CEF_REQUEST delay_ms=33 pid=42"
+        ));
+        assert!(!super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_ZGX_ENQUEUE sequence=7 delay_ms=0"
+        ));
+        assert!(!super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_ZGX_ENQUEUE sequence=7 delay_ms=33"
+        ));
+        assert!(!super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_EVENT_DELIVER sequence=7"
+        ));
+        assert!(!super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_ZGX_DISPATCH sequence=7 action=PumpNow deadline_delta_us=-500"
+        ));
+        assert!(super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_ZGX_DISPATCH sequence=7 action=PumpNow deadline_delta_us=-1500"
         ));
         assert!(super::open_trace_message_enabled(
             "milestones",
