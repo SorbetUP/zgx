@@ -851,6 +851,14 @@ fn initialize_inner() -> Result<Runtime, String> {
     let sandbox_info = WINDOWS_SANDBOX_INFO.with(std::cell::Cell::get);
     #[cfg(not(target_os = "windows"))]
     let sandbox_info = std::ptr::null_mut();
+    #[cfg(debug_assertions)]
+    let diagnostic_init_timing = diagnostic_pump_trace_enabled();
+    #[cfg(debug_assertions)]
+    let init_cpu_started_ns = diagnostic_init_timing
+        .then(event_loop_thread_cpu_time_ns)
+        .flatten();
+    #[cfg(debug_assertions)]
+    let init_started = std::time::Instant::now();
     super::cef_open_trace!("CEF_INITIALIZE_CALL_BEGIN");
     let initialized = cef::initialize(
         Some(args.as_main_args()),
@@ -858,6 +866,16 @@ fn initialize_inner() -> Result<Runtime, String> {
         Some(&mut app),
         sandbox_info,
     );
+    #[cfg(debug_assertions)]
+    if diagnostic_init_timing {
+        let thread_cpu_us = init_cpu_started_ns
+            .zip(event_loop_thread_cpu_time_ns())
+            .map(|(start, end)| end.saturating_sub(start) / 1_000);
+        super::cef_open_trace!(&format!(
+            "CEF_INITIALIZE_CALL_TIMING wall_us={} thread_cpu_us={thread_cpu_us:?}",
+            init_started.elapsed().as_micros()
+        ));
+    }
     super::cef_open_trace!(&format!(
         "CEF_INITIALIZE_CALL_RETURN initialized={}",
         initialized != 0
@@ -1016,7 +1034,26 @@ pub(super) fn request_context(profile: &str, persistent: bool) -> Result<Request
             super::cef_open_trace!(&format!(
                 "REQUEST_CONTEXT_CALL_BEGIN persistent={persistent}"
             ));
-            cef::request_context_create_context(Some(&settings), None)
+            #[cfg(debug_assertions)]
+            let diagnostic_context_timing = diagnostic_pump_trace_enabled();
+            #[cfg(debug_assertions)]
+            let cpu_started_ns = diagnostic_context_timing
+                .then(event_loop_thread_cpu_time_ns)
+                .flatten();
+            #[cfg(debug_assertions)]
+            let started = std::time::Instant::now();
+            let context = cef::request_context_create_context(Some(&settings), None);
+            #[cfg(debug_assertions)]
+            if diagnostic_context_timing {
+                let thread_cpu_us = cpu_started_ns
+                    .zip(event_loop_thread_cpu_time_ns())
+                    .map(|(start, end)| end.saturating_sub(start) / 1_000);
+                super::cef_open_trace!(&format!(
+                    "REQUEST_CONTEXT_CALL_TIMING wall_us={} thread_cpu_us={thread_cpu_us:?}",
+                    started.elapsed().as_micros()
+                ));
+            }
+            context
         }
         .ok_or_else(|| format!("CEF could not create request context for profile `{profile}`"))?;
         super::cef_open_trace!(&format!(
