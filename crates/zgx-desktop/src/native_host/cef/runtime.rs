@@ -41,6 +41,8 @@ static OPEN_TRACE_EPOCH: OnceLock<Instant> = OnceLock::new();
 #[cfg(debug_assertions)]
 static OPEN_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(debug_assertions)]
+static OPEN_TRACE_MODE: OnceLock<String> = OnceLock::new();
+#[cfg(debug_assertions)]
 static CLOSE_RACE_DIAGNOSTIC_LOCK: Mutex<()> = Mutex::new(());
 
 /// Read a CEF tuning variable under its generic `ZGX_CEF_*` name, falling
@@ -124,6 +126,12 @@ pub(super) fn trace_open_impl(message: &str) {
     if !trace_open_enabled() {
         return;
     }
+    let mode = OPEN_TRACE_MODE.get_or_init(|| {
+        std::env::var("ZGX_CEF_OPEN_TRACE_MODE").unwrap_or_else(|_| "verbose".into())
+    });
+    if !open_trace_message_enabled(mode, message) {
+        return;
+    }
     let elapsed = OPEN_TRACE_EPOCH.get_or_init(Instant::now).elapsed();
     // Use the same host clock as zgx_gpu::present_log so CEF callbacks and
     // native/GPU presentation records can be merged without relying on
@@ -145,6 +153,33 @@ pub(super) fn trace_open_impl(message: &str) {
     // packaged fixture retain the same trace. One file per PID avoids
     // cross-process line interleaving when Chromium helpers emit callbacks.
     zgx_gpu::present_log::append_trace_record(&line);
+}
+
+fn open_trace_message_enabled(mode: &str, message: &str) -> bool {
+    if mode != "milestones" {
+        return true;
+    }
+
+    // CEF can request an immediate external-pump wakeup many times per
+    // second. Logging each request and each do_message_loop_work call
+    // perturbs the very scheduling and CPU behavior the fixture measures.
+    // Keep non-immediate deadlines and unusually slow pump calls visible.
+    if message.starts_with("PUMP_WORK_BEGIN") {
+        return false;
+    }
+    if let Some(elapsed) = message.strip_prefix("PUMP_WORK_END elapsed_us=") {
+        return elapsed
+            .parse::<u128>()
+            .is_ok_and(|elapsed| elapsed >= 2_000);
+    }
+    if let Some(delay) = message.strip_prefix("PUMP_CEF_REQUEST delay_ms=") {
+        let millis = delay
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok());
+        return millis.is_some_and(|millis| millis > 0);
+    }
+    true
 }
 
 #[cfg(debug_assertions)]
@@ -1336,6 +1371,38 @@ mod tests {
         record_visited_origin, registrable_domain, schedule_while_running, site_origins,
     };
     use std::{cell::RefCell, collections::HashMap, fs, path::Path, rc::Rc, time::SystemTime};
+
+    #[test]
+    fn milestone_trace_suppresses_hot_pump_noise_but_keeps_scheduling_outliers() {
+        assert!(!super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_WORK_BEGIN runtime_initialized=true"
+        ));
+        assert!(!super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_CEF_REQUEST delay_ms=0 pid=42"
+        ));
+        assert!(!super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_WORK_END elapsed_us=120"
+        ));
+        assert!(super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_CEF_REQUEST delay_ms=12 pid=42"
+        ));
+        assert!(super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_WORK_END elapsed_us=2000"
+        ));
+        assert!(super::open_trace_message_enabled(
+            "milestones",
+            "AFTER_CREATED id=7"
+        ));
+        assert!(super::open_trace_message_enabled(
+            "verbose",
+            "PUMP_WORK_BEGIN runtime_initialized=true"
+        ));
+    }
 
     fn session_store() -> OriginStoreHandle {
         super::ephemeral_origin_store().unwrap()
