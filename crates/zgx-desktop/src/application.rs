@@ -3222,6 +3222,17 @@ impl Host {
         let scene = self.context.ui.scene.clone();
         let mut scene = scene.borrow_mut();
         let report = scene.flush();
+        #[cfg(feature = "cef")]
+        if !report.damage.is_empty() {
+            crate::native_host::cef::cef_open_trace!(&format!(
+                "ZGX_SCENE_FLUSH damage_rects={} frame_paced={} present_ready={} frame_arrived={} frame_interval_ns={}",
+                report.damage.len(),
+                self.frame_paced,
+                self.present_ready,
+                self.frame_arrived,
+                self.frame_interval.as_nanos(),
+            ));
+        }
         // Reading it is a list a client's update needs and no other update:
         // not with none reading the tree.
         if self.context.ui.assistive_technology() {
@@ -5455,6 +5466,15 @@ impl Host {
                 self.force |= !cfg!(target_os = "macos");
             }
             WindowEvent::RedrawRequested => {
+                #[cfg(feature = "cef")]
+                crate::native_host::cef::cef_open_trace!(&format!(
+                    "ZGX_REDRAW_REQUESTED frame_paced={} present_ready_before={} frame_redraw_requested={} frame_arrived={} frame_interval_ns={}",
+                    self.frame_paced,
+                    self.present_ready,
+                    self.frame_redraw_requested,
+                    self.frame_arrived,
+                    self.frame_interval.as_nanos(),
+                ));
                 self.present_ready = true;
                 self.presentation.expose();
                 // Other platforms may have lost the window's contents; on

@@ -621,8 +621,21 @@ wrap_render_handler! {
                 ));
             }
             frame.revision = frame.revision.wrapping_add(1);
+            let frame_revision = frame.revision;
             drop(frame);
+            if first_visible_paint {
+                super::cef_open_trace!(&format!(
+                    "FIRST_FRAME_INVALIDATE_BEGIN id={} revision={frame_revision}",
+                    self.state.trace_id,
+                ));
+            }
             (self.state.invalidate)();
+            if first_visible_paint {
+                super::cef_open_trace!(&format!(
+                    "FIRST_FRAME_INVALIDATE_RETURN id={} revision={frame_revision}",
+                    self.state.trace_id,
+                ));
+            }
         }
 
         fn start_dragging(

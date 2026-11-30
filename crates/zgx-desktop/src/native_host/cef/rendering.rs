@@ -261,6 +261,7 @@ pub(super) struct Painter {
     scale: Arc<Mutex<f32>>,
     browser: Rc<RefCell<Option<Browser>>>,
     first_frame_uploaded: bool,
+    first_frame_painter_entered: bool,
     last_visible_upload_epoch: u64,
     trace_id: u64,
 }
@@ -288,6 +289,7 @@ impl Painter {
             scale,
             browser,
             first_frame_uploaded: false,
+            first_frame_painter_entered: false,
             last_visible_upload_epoch: 0,
             trace_id,
         }
@@ -326,6 +328,24 @@ impl Viewport for Painter {
                     ..Default::default()
                 });
             return;
+        }
+        if !self.first_frame_painter_entered {
+            let pending_first_frame = {
+                let shared = self
+                    .frame
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                (shared.width > 0 && shared.height > 0 && shared.revision != shared.consumed)
+                    .then_some((shared.revision, shared.width, shared.height))
+            };
+            if let Some((revision, width, height)) = pending_first_frame {
+                self.first_frame_painter_entered = true;
+                super::cef_open_trace!(&format!(
+                    "FIRST_FRAME_PAINTER_ENTRY id={} revision={revision} size={width}x{height} epoch={}",
+                    self.trace_id,
+                    self.visible_epoch.get(),
+                ));
+            }
         }
         let size = (frame.size.0.max(1), frame.size.1.max(1));
         self.size = size;
