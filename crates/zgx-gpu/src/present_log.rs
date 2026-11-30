@@ -13,6 +13,14 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| zgx::env::var_os("ZGX_PRESENT_LOG").is_some_and(|v| v != "0"))
 }
 
+/// Whether the opt-in presentation trace has an output sink.  The CEF open
+/// trace uses the same file so GPU-view markers can be correlated with CEF
+/// callbacks without enabling stderr logging for every presentation.
+pub(crate) fn trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() || zgx::env::var_os("ZGX_CEF_OPEN_TRACE_FILE").is_some())
+}
+
 /// Nanoseconds on the host clock.
 pub fn now_ns() -> u64 {
     #[cfg(target_os = "macos")]
@@ -70,6 +78,40 @@ pub fn log(what: impl FnOnce() -> String) {
             std::thread::current().id(),
         ));
     }
+}
+
+/// Append a low-volume correlation marker when either presentation tracing or
+/// the CEF open trace is enabled.  Unlike `log`, this also writes markers to
+/// the CEF trace file when stderr presentation logging is disabled.
+pub fn trace(what: impl FnOnce() -> String) {
+    if !trace_enabled() {
+        return;
+    }
+    let host_ns = now_ns();
+    let what = what();
+    if enabled() {
+        eprintln!("PRESENT {:.6} {what}", host_ns as f64 / 1e9);
+    }
+    append_trace_record(&format!(
+        "[PRESENT pid={} tid={:?} host_ns={host_ns}] {what}",
+        std::process::id(),
+        std::thread::current().id(),
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn trace_gating_requires_an_opt_in_sink() {
+        assert!(!super::trace_enabled_for_test(false, false));
+        assert!(super::trace_enabled_for_test(true, false));
+        assert!(super::trace_enabled_for_test(false, true));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn trace_enabled_for_test(present: bool, cef_file: bool) -> bool {
+    present || cef_file
 }
 
 /// Append an opt-in native-presentation record to the same per-process file

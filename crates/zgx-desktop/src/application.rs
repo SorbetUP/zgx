@@ -3572,9 +3572,13 @@ impl Host {
                 // change in one transaction (committed when it drops).
                 let transaction = self.native.begin();
                 self.native.present_overlay()?;
+                let present_token = self.frames_tried;
                 // Checked above; `self` is borrowed in between, so no `if let`.
                 #[allow(clippy::unnecessary_unwrap)]
                 let renderer = self.renderer.as_mut().expect("checked above");
+                zgx_gpu::present_log::trace(|| {
+                    format!("ZGX_WINDOW_PRESENT_BEGIN token={present_token}")
+                });
                 // Windows: a frame of the app's own timing ready near the
                 // compositor's latch waits until just past it, as macOS's
                 // steady frames keep to the refresh grid (input shows at
@@ -3596,6 +3600,9 @@ impl Host {
                 #[cfg(target_os = "macos")]
                 let ready_at = std::cell::Cell::new(None);
                 let status = renderer.present_with_notify(|| {
+                    zgx_gpu::present_log::trace(|| {
+                        format!("ZGX_WINDOW_PRESENT_HANDOFF token={present_token}")
+                    });
                     window.pre_present_notify();
                     #[cfg(windows)]
                     if let Some(wait) = hold {
@@ -3625,6 +3632,9 @@ impl Host {
                         std::thread::sleep(wait);
                     }
                 })?;
+                zgx_gpu::present_log::trace(|| {
+                    format!("ZGX_WINDOW_PRESENT_RETURN token={present_token} status={status:?}")
+                });
                 // In the frame's transaction: the editor's caret and Core
                 // Animation's never show together, nor neither.
                 #[cfg(target_os = "macos")]

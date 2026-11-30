@@ -830,6 +830,10 @@ pub(super) fn backend(
         visible_epoch.clone(),
         creation_id,
     ));
+    super::cef_open_trace!(&format!(
+        "CEF_VIEW_BIND id={creation_id} view={}",
+        gpu.id()
+    ));
     let page = Rc::new(Page {
         web: web.downgrade(),
         trace_id: creation_id,
@@ -1202,6 +1206,10 @@ pub(super) fn prepare_popup(
         visible.clone(),
         visible_epoch.clone(),
         creation_id,
+    ));
+    super::cef_open_trace!(&format!(
+        "CEF_VIEW_BIND id={creation_id} view={}",
+        gpu.id()
     ));
     let page = Rc::new(Page {
         web: page_web.clone(),

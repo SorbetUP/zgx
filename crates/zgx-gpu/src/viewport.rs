@@ -467,6 +467,17 @@ impl GpuRenderer {
         image: &zgx::image::ImageData,
         frame: &zgx::gpu_view::GpuFrame,
     ) -> Result<(), GpuError> {
+        let trace = crate::present_log::trace_enabled();
+        if trace {
+            crate::present_log::trace(|| {
+                format!(
+                    "ZGX_GPU_VIEW_FRAME_BEGIN view={} shown_by={} image={}",
+                    frame.view,
+                    frame.shown_by,
+                    image.id()
+                )
+            });
+        }
         let max = self.view_device().0.limits().max_texture_dimension_2d;
         let size = (
             ((frame.width * self.scale).ceil() as u32).clamp(1, max),
@@ -544,6 +555,16 @@ impl GpuRenderer {
             }
         };
         self.paint(key, size, &targets.0, targets.1.as_ref(), crate::FORMAT)?;
+        if trace {
+            crate::present_log::trace(|| {
+                format!(
+                    "ZGX_GPU_VIEW_FRAME_SUBMITTED view={} shown_by={} image={}",
+                    frame.view,
+                    frame.shown_by,
+                    image.id()
+                )
+            });
+        }
         // Composited: off its plane, if it was on one, in this frame's
         // transaction (the frame drawing it into the window shows with it).
         #[cfg(target_os = "macos")]
