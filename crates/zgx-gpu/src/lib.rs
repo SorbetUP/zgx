@@ -3556,6 +3556,76 @@ fn catch_up(
 #[cfg(all(test, own_surfaces))]
 mod catch_up_tests {
     use super::catch_up;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_catch_up_needs_no_wgpu_pipeline_and_matches_wgpu_pixels() {
+        use super::{GpuRenderer, LayerPresent, NodeKind, Rect, Scene, layer_present};
+        use zgx::scene::Color;
+
+        const SIZE: u32 = 16;
+        let mut gpu = GpuRenderer::new(SIZE, SIZE).expect("a Metal device");
+        if gpu.mapped.is_none() {
+            // Direct Metal uses mapped vertices, absent on discrete devices.
+            return;
+        }
+        let mut scene = Scene::new(SIZE as f32, SIZE as f32);
+        scene.set_kind(scene.root(), NodeKind::Rect(Color(0, 0, 255, 255)));
+        scene.flush();
+        let damage = Rect::new(0., 0., 8., SIZE as f32);
+
+        for direct in [true, false] {
+            if !direct {
+                gpu.mapped = None;
+            }
+            let shown = layer_present::Buffer::new(&gpu.device, SIZE, SIZE).unwrap();
+            let target = layer_present::Buffer::new(&gpu.device, SIZE, SIZE).unwrap();
+            gpu.queue.write_texture(
+                shown.texture.as_image_copy(),
+                &[0, 0, 255, 255].repeat((SIZE * SIZE) as usize),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SIZE * 4),
+                    rows_per_image: Some(SIZE),
+                },
+                shown.texture.size(),
+            );
+            gpu.queue.submit([]);
+            gpu.target = target.texture.clone();
+            gpu.view = target.view.clone();
+            gpu.layer_present = Some(LayerPresent {
+                buffers: vec![(shown, Some(1)), (target, None)],
+                shown: Some(0),
+                current: Some(1),
+                catch_up: vec![(0, 0, SIZE, SIZE)],
+                ..Default::default()
+            });
+            gpu.scene_identity = Some(scene.identity());
+            gpu.fresh = false;
+
+            let metal_frames = gpu.debug_metal_frames();
+            gpu.render(&scene, &[damage]).unwrap();
+            assert_eq!(gpu.debug_metal_frames() - metal_frames, u64::from(direct));
+            assert_eq!(gpu.copy_offset.is_none(), direct);
+            assert_eq!(
+                gpu.layer_present.as_ref().unwrap().buffers[0]
+                    .0
+                    .copy_source
+                    .get()
+                    .is_none(),
+                direct
+            );
+            let pixels = gpu.readback().unwrap();
+            assert_eq!(&pixels[..4], &[0, 0, 255, 255], "repainted blue");
+            let outside = (SIZE as usize - 1) * 4;
+            assert_eq!(
+                &pixels[outside..outside + 4],
+                &[255, 0, 0, 255],
+                "copied red from the shown surface"
+            );
+        }
+    }
+
     #[test]
     fn a_surface_takes_the_changes_since_the_frame_it_holds() {
         let history: std::collections::VecDeque<_> = [
@@ -11664,8 +11734,8 @@ impl GpuRenderer {
         // shown surface at the start of the frame's first pass, as instances
         // after the frame's quads.
         #[cfg(own_surfaces)]
-        let mut catch_up = shown.and_then(|shown| {
-            let (bind, draws) = self.catch_up_draws(shown, &copies, &regions)?;
+        let catch_up = shown.and_then(|_| {
+            let draws = self.catch_up_draws(&copies, &regions)?;
             stats.scroll_copies += copies.len();
             let start = quads.len() as u32;
             quads.extend(draws.into_iter().map(|((x, y, w, h), (dx, dy))| Quad {
@@ -11673,7 +11743,7 @@ impl GpuRenderer {
                 uv: [dx as f32, dy as f32, 0., 0.],
                 ..bytemuck::Zeroable::zeroed()
             }));
-            Some((bind, start..quads.len() as u32))
+            Some(start..quads.len() as u32)
         });
         let needed = quads.len() * std::mem::size_of::<Quad>();
         if needed > VERTEX_BUDGET {
@@ -11791,7 +11861,6 @@ impl GpuRenderer {
                 }
                 return Err(GpuError(message));
             }
-            let catch_up = catch_up.map(|(_, instances)| instances);
             let stats = self.render_d3d11(
                 quads,
                 draws,
@@ -11901,7 +11970,6 @@ impl GpuRenderer {
                 })
             }
         {
-            let catch_up = catch_up.map(|(_, instances)| instances);
             let effects = (&effect_jobs[..], effect_first);
             let strokes = polylines.then_some(&points[..]);
             let stats = self.render_direct(
@@ -11911,6 +11979,12 @@ impl GpuRenderer {
             self.frame_points = points;
             return Ok(stats);
         }
+        // The native paths above consume only the rectangles. Build wgpu's
+        // pipeline and bind group once we know wgpu will actually use them.
+        #[cfg(own_surfaces)]
+        let mut catch_up = shown
+            .zip(catch_up)
+            .and_then(|(shown, instances)| Some((self.catch_up_bind(shown)?, instances)));
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // Glyphs rasterized while building this frame land before any pass
         // samples them. Counted as glyph uploads, not scene render passes.
@@ -16203,10 +16277,9 @@ impl GpuRenderer {
     #[cfg(own_surfaces)]
     fn catch_up_draws(
         &mut self,
-        shown: usize,
         copies: &[ScrollCopy],
         regions: &[(Rect, Scissor)],
-    ) -> Option<(wgpu::BindGroup, Vec<ScrollCopy>)> {
+    ) -> Option<Vec<ScrollCopy>> {
         let trace_started = present_log::enabled().then(std::time::Instant::now);
         let mut missing = self
             .layer_present
@@ -16248,6 +16321,17 @@ impl GpuRenderer {
                 )
             });
         }
+        Some(
+            kept.into_iter()
+                .map(|rect| (rect, (0, 0)))
+                .chain(copies.iter().copied())
+                .collect(),
+        )
+    }
+
+    #[cfg(own_surfaces)]
+    fn catch_up_bind(&mut self, shown: usize) -> Option<wgpu::BindGroup> {
+        let trace_started = present_log::enabled().then(std::time::Instant::now);
         let pipeline_was_ready = self.copy_offset.is_some();
         let pipeline = self.copy_offset.get_or_insert_with(|| {
             let shader_started = present_log::enabled().then(std::time::Instant::now);
@@ -16338,12 +16422,7 @@ impl GpuRenderer {
                 )
             });
         }
-        let draws = kept
-            .into_iter()
-            .map(|rect| (rect, (0, 0)))
-            .chain(copies.iter().copied())
-            .collect();
-        Some((bind, draws))
+        Some(bind)
     }
     /// Make a surface the retained target for the frame about to draw,
     /// unless one is: one the window server is done with, with the regions it
