@@ -1290,7 +1290,10 @@ pub(super) fn prepare_popup(
             }
         }),
         created: Rc::new(move |browser| {
-            super::cef_open_trace!(&format!("AFTER_CREATED id={creation_id} browser={}", browser.identifier()));
+            super::cef_open_trace!(&format!(
+                "AFTER_CREATED id={creation_id} browser={}",
+                browser.identifier()
+            ));
             let current_url = browser
                 .main_frame()
                 .map(|frame| CefString::from(&frame.url()).to_string())
@@ -1567,9 +1570,13 @@ impl Drop for Visible {
             if page.visible.get() != 0 {
                 return;
             }
-            super::rendering::release_hidden_frame_buffers(&page.frame, &page.popup);
+            let (view_cpu_bytes, popup_cpu_bytes) =
+                super::rendering::release_hidden_frame_buffers(&page.frame, &page.popup);
             let released = zgx_gpu::viewport::try_release_cached_resources(&page.gpu);
-            super::cef_open_trace!(&format!("HIDDEN_SURFACE_RELEASE gpu={released}"));
+            super::cef_open_trace!(&format!(
+                "HIDDEN_SURFACE_RELEASE id={} view_cpu_capacity_bytes={} popup_cpu_capacity_bytes={} gpu_painter_released={released}",
+                page.trace_id, view_cpu_bytes, popup_cpu_bytes
+            ));
         });
     }
 }

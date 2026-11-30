@@ -32,13 +32,16 @@ pub(super) type SharedFrame = Arc<Mutex<Frame>>;
 
 impl Frame {
     /// Drop pixels and their allocation; the next paint must copy a full frame.
-    pub(super) fn release_pixels(&mut self) {
+    pub(super) fn release_pixels(&mut self) -> usize {
+        let owned_capacity_bytes =
+            self.pixels.capacity() + self.dirty.capacity() * std::mem::size_of::<Rect>();
         self.width = 0;
         self.height = 0;
         self.pixels = Vec::new();
         self.dirty = Vec::new();
         self.dirty_full = false;
         self.consumed = self.revision;
+        owned_capacity_bytes
     }
 
     /// Merge newly reported dirty rects into the pending set: several
@@ -219,16 +222,20 @@ fn log_oversized_paint_once(width: i32, height: i32, bound: (i32, i32)) {
 
 /// Release only pixel allocations on hide; preserve native popup geometry
 /// and visibility so a remount can request another popup paint if necessary.
-pub(super) fn release_hidden_frame_buffers(frame: &SharedFrame, popup: &SharedPopup) {
-    frame
+pub(super) fn release_hidden_frame_buffers(
+    frame: &SharedFrame,
+    popup: &SharedPopup,
+) -> (usize, usize) {
+    let view_bytes = frame
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .release_pixels();
-    popup
+    let popup_bytes = popup
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .frame
         .release_pixels();
+    (view_bytes, popup_bytes)
 }
 
 /// Drop a closed OSR popup's pixel allocation while preserving its last rect.
@@ -636,7 +643,17 @@ impl Viewport for Painter {
         } else {
             // Dropdown surfaces are short lived; do not retain a GPU texture
             // or its staging capacity after CEF closes the popup.
-            self.popup_gpu = None;
+            if self.popup_gpu.is_some() {
+                #[cfg(debug_assertions)]
+                {
+                    let (texture_bytes, staging_bytes) = blit_cache_bytes(&self.popup_gpu);
+                    super::cef_open_trace!(&format!(
+                        "CEF_POPUP_GPU_CACHE_RELEASE id={} texture_est_bytes={} staging_capacity_bytes={}",
+                        self.trace_id, texture_bytes, staging_bytes
+                    ));
+                }
+                self.popup_gpu = None;
+            }
         }
         let popup_rect = popup.rect;
         drop(popup);
@@ -687,6 +704,15 @@ impl Viewport for Painter {
     fn release_cached_resources(&mut self) {
         // Drop painter-owned textures, bind groups and staging capacity.
         // wgpu retains any resources still in flight until safe to free.
+        #[cfg(debug_assertions)]
+        {
+            let (view_texture, view_staging) = blit_cache_bytes(&self.gpu);
+            let (popup_texture, popup_staging) = blit_cache_bytes(&self.popup_gpu);
+            super::cef_open_trace!(&format!(
+                "CEF_GPU_CACHE_RELEASE id={} view_texture_est_bytes={} view_staging_capacity_bytes={} popup_texture_est_bytes={} popup_staging_capacity_bytes={}",
+                self.trace_id, view_texture, view_staging, popup_texture, popup_staging
+            ));
+        }
         self.gpu = None;
         self.popup_gpu = None;
     }
@@ -714,6 +740,19 @@ impl Viewport for Painter {
             popup.frame.dirty_full = true;
         }
     }
+}
+
+#[cfg(debug_assertions)]
+fn blit_cache_bytes(blit: &Option<Blit>) -> (u64, usize) {
+    let Some(blit) = blit else {
+        return (0, 0);
+    };
+    let texture_bytes = blit
+        .texture
+        .as_ref()
+        .map(|(_, _, (width, height))| u64::from(*width) * u64::from(*height) * 4)
+        .unwrap_or(0);
+    (texture_bytes, blit.staging.capacity())
 }
 
 impl Blit {
@@ -949,7 +988,19 @@ mod tests {
             visible: true,
         }));
 
-        release_hidden_frame_buffers(&frame, &popup);
+        let view_capacity_bytes = {
+            let frame = frame.lock().unwrap();
+            frame.pixels.capacity() + frame.dirty.capacity() * std::mem::size_of::<Rect>()
+        };
+        let popup_capacity_bytes = {
+            let popup = popup.lock().unwrap();
+            popup.frame.pixels.capacity()
+                + popup.frame.dirty.capacity() * std::mem::size_of::<Rect>()
+        };
+        assert_eq!(
+            release_hidden_frame_buffers(&frame, &popup),
+            (view_capacity_bytes, popup_capacity_bytes)
+        );
 
         let frame = frame.lock().unwrap();
         assert_eq!((frame.width, frame.height), (0, 0));
