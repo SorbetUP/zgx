@@ -33,6 +33,8 @@ enum BrowserLifecycle {
 
 pub(super) struct Page {
     web: zgx::web_view::WeakWebView,
+    trace_id: u64,
+    visible_epoch: Rc<Cell<u64>>,
     /// The exact asynchronous CEF creation request owned by this page. It is
     /// cleared when the browser callback arrives or the page is dropped.
     creation_id: Cell<Option<u64>>,
@@ -817,6 +819,7 @@ pub(super) fn backend(
     let scale = Arc::new(Mutex::new(1.));
     let browser = Rc::new(RefCell::new(None));
     let visible = Rc::new(Cell::new(0));
+    let visible_epoch = Rc::new(Cell::new(0));
     let gpu = zgx_gpu::viewport::view(Painter::new(
         frame.clone(),
         popup.clone(),
@@ -824,10 +827,13 @@ pub(super) fn backend(
         scale.clone(),
         browser.clone(),
         visible.clone(),
+        visible_epoch.clone(),
         creation_id,
     ));
     let page = Rc::new(Page {
         web: web.downgrade(),
+        trace_id: creation_id,
+        visible_epoch,
         creation_id: Cell::new(None),
         permissions: permissions.clone(),
         origins: origins.clone(),
@@ -1184,6 +1190,7 @@ pub(super) fn prepare_popup(
     let scale = Arc::new(Mutex::new(1.));
     let browser = Rc::new(RefCell::new(None));
     let visible = Rc::new(Cell::new(0));
+    let visible_epoch = Rc::new(Cell::new(0));
     let gpu = zgx_gpu::viewport::view(Painter::new(
         frame.clone(),
         popup.clone(),
@@ -1191,10 +1198,13 @@ pub(super) fn prepare_popup(
         scale.clone(),
         browser.clone(),
         visible.clone(),
+        visible_epoch.clone(),
         creation_id,
     ));
     let page = Rc::new(Page {
         web: page_web.clone(),
+        trace_id: creation_id,
+        visible_epoch,
         creation_id: Cell::new(Some(creation_id)),
         permissions: permissions.clone(),
         origins: origins.clone(),
@@ -1473,20 +1483,24 @@ pub(super) fn view(page: Rc<Page>) -> View {
                     .scene()
                     .as_ref()
                     .map_or_else(Weak::new, Rc::downgrade);
-                if mount_page.visible.replace(mount_page.visible.get() + 1) == 0
-                    && let Some(browser) = mount_page.browser.borrow().as_ref()
-                    && let Some(host) = browser.host()
-                {
-                    super::cef_open_trace!("BROWSER_VISIBILITY hidden=false reason=mount");
-                    host.was_hidden(0);
-                    host.invalidate(PaintElementType::VIEW);
-                    let popup_visible = mount_page
-                        .popup
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .visible;
-                    if popup_visible {
-                        host.invalidate(PaintElementType::POPUP);
+                if mount_page.visible.replace(mount_page.visible.get() + 1) == 0 {
+                    let epoch = mount_page.visible_epoch.get().wrapping_add(1);
+                    mount_page.visible_epoch.set(epoch);
+                    super::cef_open_trace!(&format!(
+                        "BROWSER_VISIBILITY hidden=false id={} epoch={} reason=mount",
+                        mount_page.trace_id, epoch
+                    ));
+                    if let Some(host) = mount_page.browser.borrow().as_ref().and_then(|b| b.host()) {
+                        host.was_hidden(0);
+                        host.invalidate(PaintElementType::VIEW);
+                        let popup_visible = mount_page
+                            .popup
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .visible;
+                        if popup_visible {
+                            host.invalidate(PaintElementType::POPUP);
+                        }
                     }
                 }
                 handle.retain(Visible(visible_page.clone(), handle.node()));

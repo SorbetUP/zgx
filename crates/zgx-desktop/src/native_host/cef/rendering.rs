@@ -253,6 +253,7 @@ pub(super) struct Painter {
     pub frame: SharedFrame,
     pub popup: SharedPopup,
     pub visible: Rc<Cell<u32>>,
+    visible_epoch: Rc<Cell<u64>>,
     size: (u32, u32),
     gpu: Option<Blit>,
     popup_gpu: Option<Blit>,
@@ -260,6 +261,7 @@ pub(super) struct Painter {
     scale: Arc<Mutex<f32>>,
     browser: Rc<RefCell<Option<Browser>>>,
     first_frame_uploaded: bool,
+    last_visible_upload_epoch: u64,
     trace_id: u64,
 }
 
@@ -271,12 +273,14 @@ impl Painter {
         scale: Arc<Mutex<f32>>,
         browser: Rc<RefCell<Option<Browser>>>,
         visible: Rc<Cell<u32>>,
+        visible_epoch: Rc<Cell<u64>>,
         trace_id: u64,
     ) -> Self {
         Self {
             frame,
             popup,
             visible,
+            visible_epoch,
             size: (1024, 768),
             gpu: None,
             popup_gpu: None,
@@ -284,6 +288,7 @@ impl Painter {
             scale,
             browser,
             first_frame_uploaded: false,
+            last_visible_upload_epoch: 0,
             trace_id,
         }
     }
@@ -490,6 +495,14 @@ impl Viewport for Painter {
                 }
             }
             // `take_pending` already marked the frame consumed.
+            let visible_epoch = self.visible_epoch.get();
+            if self.visible.get() > 0 && visible_epoch > self.last_visible_upload_epoch {
+                self.last_visible_upload_epoch = visible_epoch;
+                super::cef_open_trace!(&format!(
+                    "FRAME_AFTER_VISIBLE_UPLOAD id={} epoch={} revision={} size={}x{}",
+                    self.trace_id, visible_epoch, shared.revision, source_size.0, source_size.1
+                ));
+            }
         }
         drop(shared);
         let mut popup = self
@@ -956,6 +969,7 @@ mod tests {
             Arc::new(Mutex::new(1.)),
             Rc::new(RefCell::new(None)),
             Rc::new(Cell::new(1)),
+            Rc::new(Cell::new(0)),
             0,
         );
         // Simulate device loss after the current page and popup frames were
