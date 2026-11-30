@@ -43,6 +43,25 @@ pub(crate) fn trace_open_enabled() -> bool {
     runtime::trace_open_enabled()
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn trace_pump_zyg_enqueue(sequence: u64, delay_ms: i64) {
+    runtime::record_pump_trace(runtime::PumpTraceKind::ZgxEnqueue { sequence, delay_ms });
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn trace_pump_event_delivered(sequence: u64) {
+    runtime::record_pump_trace(runtime::PumpTraceKind::EventDelivered { sequence });
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn trace_pump_dispatch(sequence: u64, action: &'static str, deadline_delta_us: i128) {
+    runtime::record_pump_trace(runtime::PumpTraceKind::Dispatch {
+        sequence,
+        action,
+        deadline_delta_us,
+    });
+}
+
 pub(crate) fn page_views(
     dialogs: crate::FileDialogs,
     tasks: crate::TaskSpawner,

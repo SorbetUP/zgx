@@ -44,6 +44,69 @@ static OPEN_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
 static OPEN_TRACE_MODE: OnceLock<String> = OnceLock::new();
 #[cfg(debug_assertions)]
 static CLOSE_RACE_DIAGNOSTIC_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(debug_assertions)]
+const PUMP_TRACE_CAPACITY: usize = 256;
+#[cfg(debug_assertions)]
+static PUMP_TRACE: OnceLock<Mutex<PumpTraceBuffer>> = OnceLock::new();
+#[cfg(debug_assertions)]
+static PUMP_TRACE_DUMPED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PumpTraceKind {
+    CefRequest {
+        delay_ms: i64,
+    },
+    ZgxEnqueue {
+        sequence: u64,
+        delay_ms: i64,
+    },
+    EventDelivered {
+        sequence: u64,
+    },
+    Dispatch {
+        sequence: u64,
+        action: &'static str,
+        deadline_delta_us: i128,
+    },
+    Work {
+        elapsed_us: u128,
+    },
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PumpTraceEvent {
+    host_ns: u64,
+    kind: PumpTraceKind,
+}
+
+#[cfg(debug_assertions)]
+struct PumpTraceBuffer {
+    events: VecDeque<PumpTraceEvent>,
+    total: u64,
+    dropped: u64,
+}
+
+#[cfg(debug_assertions)]
+impl PumpTraceBuffer {
+    fn new() -> Self {
+        Self {
+            events: VecDeque::with_capacity(PUMP_TRACE_CAPACITY),
+            total: 0,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, event: PumpTraceEvent) {
+        self.total = self.total.saturating_add(1);
+        if self.events.len() == PUMP_TRACE_CAPACITY {
+            self.events.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.events.push_back(event);
+    }
+}
 
 /// Read a CEF tuning variable under its generic `ZGX_CEF_*` name, falling
 /// back to the legacy app-specific `POLYSCALE_CEF_*` name so existing
@@ -155,7 +218,86 @@ pub(super) fn trace_open_impl(message: &str) {
     zgx_gpu::present_log::append_trace_record(&line);
 }
 
+#[cfg(debug_assertions)]
+fn open_trace_mode() -> &'static str {
+    OPEN_TRACE_MODE
+        .get_or_init(|| {
+            std::env::var("ZGX_CEF_OPEN_TRACE_MODE").unwrap_or_else(|_| "verbose".into())
+        })
+        .as_str()
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn diagnostic_pump_trace_enabled() -> bool {
+    trace_open_enabled() && open_trace_mode() == "diagnostic"
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn record_pump_trace(kind: PumpTraceKind) {
+    if !diagnostic_pump_trace_enabled()
+        || PUMP_TRACE_DUMPED.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let trace = PUMP_TRACE.get_or_init(|| Mutex::new(PumpTraceBuffer::new()));
+    let mut trace = trace.lock().unwrap_or_else(|poison| poison.into_inner());
+    // Stamp while holding the lock so buffer order and host-clock order agree
+    // even if a CEF scheduling callback races the UI thread's pump callback.
+    trace.push(PumpTraceEvent {
+        host_ns: zgx_gpu::present_log::now_ns(),
+        kind,
+    });
+}
+
+#[cfg(debug_assertions)]
+fn format_pump_trace(events: &[PumpTraceEvent], total: u64, dropped: u64) -> String {
+    format!(
+        "CEF_PUMP_DIAGNOSTIC count={total} retained={} dropped={dropped} events={events:?}",
+        events.len()
+    )
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn dump_pump_trace_at_first_load_start() {
+    use std::sync::atomic::Ordering;
+
+    if !diagnostic_pump_trace_enabled() || PUMP_TRACE_DUMPED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (events, total, dropped) = {
+        let mut trace = PUMP_TRACE
+            .get_or_init(|| Mutex::new(PumpTraceBuffer::new()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (
+            std::mem::take(&mut trace.events)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            trace.total,
+            trace.dropped,
+        )
+    };
+    // One append at the milestone avoids the per-pump file I/O that would
+    // perturb the scheduling interval being diagnosed.
+    trace_open_impl(&format_pump_trace(&events, total, dropped));
+}
+
 fn open_trace_message_enabled(mode: &str, message: &str) -> bool {
+    if mode == "diagnostic" {
+        // These events are captured as fixed-size records in memory and
+        // emitted once at first main-frame LoadStart.
+        return ![
+            "PUMP_CEF_REQUEST",
+            "PUMP_ZGX_ENQUEUE",
+            "PUMP_EVENT_DELIVER",
+            "PUMP_ZGX_DISPATCH",
+            "PUMP_WORK_BEGIN",
+            "PUMP_WORK_END",
+            "PUMP_REENTRANT",
+        ]
+        .iter()
+        .any(|prefix| message.starts_with(prefix));
+    }
     if mode != "milestones" {
         return true;
     }
@@ -335,6 +477,8 @@ wrap_browser_process_handler! {
     struct PumpHandler { schedule: Arc<dyn Fn(i64)> }
     impl BrowserProcessHandler {
     fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+        #[cfg(debug_assertions)]
+        record_pump_trace(PumpTraceKind::CefRequest { delay_ms });
         super::cef_open_trace!(&format!(
             "PUMP_CEF_REQUEST delay_ms={delay_ms} pid={}",
             std::process::id()
@@ -876,10 +1020,10 @@ pub(super) fn pump() {
             cef::do_message_loop_work();
         }
     });
-    super::cef_open_trace!(&format!(
-        "PUMP_WORK_END elapsed_us={}",
-        pump_started.elapsed().as_micros()
-    ));
+    let elapsed_us = pump_started.elapsed().as_micros();
+    #[cfg(debug_assertions)]
+    record_pump_trace(PumpTraceKind::Work { elapsed_us });
+    super::cef_open_trace!(&format!("PUMP_WORK_END elapsed_us={elapsed_us}"));
     PUMPING.with(|pumping| pumping.set(false));
     if PUMP_DEFERRED.with(take_deferred_pump) {
         super::cef_trace!("PUMP deferred request scheduled after return");
@@ -1403,6 +1547,69 @@ mod tests {
         assert!(super::open_trace_message_enabled(
             "verbose",
             "PUMP_WORK_BEGIN runtime_initialized=true"
+        ));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn diagnostic_trace_is_bounded_and_formats_timing_fields() {
+        let mut buffer = super::PumpTraceBuffer::new();
+        for host_ns in 0..(super::PUMP_TRACE_CAPACITY as u64 + 3) {
+            buffer.push(super::PumpTraceEvent {
+                host_ns,
+                kind: super::PumpTraceKind::Work {
+                    elapsed_us: host_ns as u128,
+                },
+            });
+        }
+
+        assert_eq!(buffer.events.len(), super::PUMP_TRACE_CAPACITY);
+        assert_eq!(buffer.total, super::PUMP_TRACE_CAPACITY as u64 + 3);
+        assert_eq!(buffer.dropped, 3);
+        assert_eq!(buffer.events.front().map(|event| event.host_ns), Some(3));
+        assert_eq!(buffer.events.back().map(|event| event.host_ns), Some(258));
+        let events = buffer.events.iter().copied().collect::<Vec<_>>();
+        let formatted = super::format_pump_trace(&events, buffer.total, buffer.dropped);
+        assert!(
+            formatted.starts_with("CEF_PUMP_DIAGNOSTIC count=259 retained=256 dropped=3 events=")
+        );
+        assert!(formatted.contains("Work { elapsed_us: 258 }"));
+        assert!(!formatted.contains("https://"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn diagnostic_trace_filters_per_pump_lines_but_keeps_milestones() {
+        for message in [
+            "PUMP_CEF_REQUEST delay_ms=0 pid=42",
+            "PUMP_ZGX_ENQUEUE sequence=7 delay_ms=12",
+            "PUMP_EVENT_DELIVER sequence=7",
+            "PUMP_ZGX_DISPATCH sequence=7 action=PumpNow deadline_delta_us=-1500",
+            "PUMP_WORK_BEGIN runtime_initialized=true",
+            "PUMP_WORK_END elapsed_us=42",
+            "PUMP_REENTRANT deferred=true",
+        ] {
+            assert!(
+                !super::open_trace_message_enabled("diagnostic", message),
+                "diagnostic mode should buffer {message}"
+            );
+        }
+        assert!(super::open_trace_message_enabled(
+            "diagnostic",
+            "MAIN_LOAD_START id=7"
+        ));
+        assert!(super::open_trace_message_enabled(
+            "diagnostic",
+            "CEF_PUMP_DIAGNOSTIC count=0 retained=0 dropped=0 records="
+        ));
+        // Existing milestone mode contract remains unchanged.
+        assert!(!super::open_trace_message_enabled(
+            "milestones",
+            "PUMP_WORK_BEGIN runtime_initialized=true"
+        ));
+        assert!(super::open_trace_message_enabled(
+            "milestones",
+            "AFTER_CREATED id=7"
         ));
     }
 

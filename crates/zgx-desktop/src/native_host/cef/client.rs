@@ -654,6 +654,8 @@ wrap_load_handler! {
         fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut cef::Frame>, _transition: TransitionType) {
             let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
             super::cef_open_trace!(&format!("MAIN_LOAD_START id={}", self.trace_id));
+            #[cfg(debug_assertions)]
+            super::runtime::dump_pump_trace_at_first_load_start();
             (self.navigation_started)();
             let url = CefString::from(&frame.url()).to_string();
             let web = self.web.clone();

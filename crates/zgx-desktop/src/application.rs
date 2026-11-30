@@ -1189,6 +1189,8 @@ impl Application {
                 // generation makes already queued timer events harmless when
                 // a newer request supersedes them before dispatch.
                 let sequence = generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                #[cfg(debug_assertions)]
+                crate::native_host::cef::trace_pump_zyg_enqueue(sequence, delay_ms);
                 crate::native_host::cef::cef_open_trace!(&format!(
                     "PUMP_ZGX_ENQUEUE sequence={sequence} delay_ms={delay_ms}"
                 ));
@@ -8440,6 +8442,16 @@ impl WindowManager {
         } else {
             -(now.duration_since(deadline).as_micros() as i128)
         };
+        #[cfg(debug_assertions)]
+        crate::native_host::cef::trace_pump_dispatch(
+            sequence,
+            match action {
+                CefPumpAction::Stale => "stale",
+                CefPumpAction::Scheduled => "scheduled",
+                CefPumpAction::PumpNow => "pump_now",
+            },
+            deadline_delta_us,
+        );
         crate::native_host::cef::cef_open_trace!(&format!(
             "PUMP_ZGX_DISPATCH sequence={sequence} action={action:?} deadline_delta_us={deadline_delta_us}"
         ));
@@ -8473,6 +8485,8 @@ impl WindowManager {
             }
             #[cfg(feature = "cef")]
             Event::CefMessagePump(sequence, deadline) => {
+                #[cfg(debug_assertions)]
+                crate::native_host::cef::trace_pump_event_delivered(sequence);
                 crate::native_host::cef::cef_open_trace!(&format!(
                     "PUMP_EVENT_DELIVER sequence={sequence}"
                 ));
@@ -9977,6 +9991,8 @@ fn note_first_present() {
     FIRST_PRESENT.call_once(|| {
         let mark = first_present_mark();
         zgx::profile::mark(&mark);
+        #[cfg(all(feature = "cef", debug_assertions))]
+        crate::native_host::cef::cef_open_trace!("ZGX_FIRST_PRESENT");
         if zgx::env::var_os("ZGX_SHADER_LOG").is_some_and(|v| v != "0") {
             eprintln!("zgx: {mark}");
         }
