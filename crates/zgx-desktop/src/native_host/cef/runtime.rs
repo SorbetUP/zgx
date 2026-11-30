@@ -1723,6 +1723,20 @@ pub(super) fn has_browsers() -> bool {
     !tracker.pending_creations.is_empty() || !tracker.open_ids.is_empty()
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn diagnostic_counts() -> (usize, usize, usize) {
+    let contexts = RUNTIME.with(|runtime| {
+        runtime
+            .borrow()
+            .as_ref()
+            .map_or(0, |runtime| runtime.contexts.len())
+    });
+    let tracker = browsers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    (contexts, tracker.pending_creations.len(), tracker.open_ids.len())
+}
+
 pub(super) fn ensure_accepting_browsers() -> Result<(), String> {
     if is_shutting_down() {
         Err("CEF is shutting down and cannot create another browser".into())

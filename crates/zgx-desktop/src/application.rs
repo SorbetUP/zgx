@@ -9070,8 +9070,10 @@ impl WindowManager {
                     let result = crate::native_host::cef::warmup_runtime();
                     match result {
                         Ok(initialized_now) => {
+                            let (context_count, pending_creation_count, browser_count) =
+                                crate::native_host::cef::warmup_diagnostic_counts();
                             crate::native_host::cef::cef_open_trace!(&format!(
-                                "CEF_RUNTIME_WARMUP_RETURN ok=true initialized_now={initialized_now} browser_count=0"
+                                "CEF_RUNTIME_WARMUP_RETURN ok=true initialized_now={initialized_now} context_count={context_count} pending_creation_count={pending_creation_count} browser_count={browser_count}"
                             ))
                         }
                         Err(error) => crate::native_host::cef::cef_open_trace!(&format!(

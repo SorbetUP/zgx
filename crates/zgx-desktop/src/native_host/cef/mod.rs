@@ -187,6 +187,10 @@ pub(crate) fn warmup_runtime() -> Result<bool, String> {
     runtime::warmup()
 }
 #[cfg(all(target_os = "macos", debug_assertions))]
+pub(crate) fn warmup_diagnostic_counts() -> (usize, usize, usize) {
+    runtime::diagnostic_counts()
+}
+#[cfg(all(target_os = "macos", debug_assertions))]
 pub(crate) fn is_pumping() -> bool {
     runtime::is_pumping()
 }
