@@ -397,6 +397,11 @@ thread_local! {
     static PUMP_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(debug_assertions)]
     static PUMP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Non-zero only while cef::do_message_loop_work is executing on this
+    // thread. CEF callbacks can read this to prove whether they ran inside a
+    // particular pump call instead of inferring it from nearby timestamps.
+    #[cfg(debug_assertions)]
+    static ACTIVE_PUMP_ID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROCESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(target_os = "windows")]
     static WINDOWS_MAIN_ARGS: RefCell<Option<cef::MainArgs>> = const { RefCell::new(None) };
@@ -1014,21 +1019,42 @@ pub(super) fn pump() {
     RUNTIME.with(|runtime| {
         let initialized = runtime.borrow().is_some();
         super::cef_open_trace!(&format!(
-            "PUMP_WORK_BEGIN runtime_initialized={initialized}"
+            "PUMP_WORK_BEGIN id={pump_number} runtime_initialized={initialized}"
         ));
         if initialized {
+            #[cfg(debug_assertions)]
+            ACTIVE_PUMP_ID.with(|active| active.set(pump_number));
             cef::do_message_loop_work();
+            #[cfg(debug_assertions)]
+            ACTIVE_PUMP_ID.with(|active| active.set(0));
         }
     });
     let elapsed_us = pump_started.elapsed().as_micros();
     #[cfg(debug_assertions)]
     record_pump_trace(PumpTraceKind::Work { elapsed_us });
-    super::cef_open_trace!(&format!("PUMP_WORK_END elapsed_us={elapsed_us}"));
+    super::cef_open_trace!(&format!(
+        "PUMP_WORK_END id={pump_number} elapsed_us={elapsed_us}"
+    ));
     PUMPING.with(|pumping| pumping.set(false));
     if PUMP_DEFERRED.with(take_deferred_pump) {
         super::cef_trace!("PUMP deferred request scheduled after return");
         schedule_work(0);
     }
+}
+
+/// Return the ID of the CEF message-loop invocation currently executing on
+/// this thread. `None` means this callback was delivered outside the explicit
+/// external-pump call (or this is a non-debug build).
+pub(super) fn active_pump_id() -> Option<usize> {
+    #[cfg(debug_assertions)]
+    {
+        return ACTIVE_PUMP_ID.with(|active| match active.get() {
+            0 => None,
+            id => Some(id),
+        });
+    }
+    #[cfg(not(debug_assertions))]
+    None
 }
 
 fn enter_pump(pumping: &std::cell::Cell<bool>) -> bool {

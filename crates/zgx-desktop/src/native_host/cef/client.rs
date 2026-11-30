@@ -606,7 +606,11 @@ wrap_render_handler! {
             }
             let first_visible_paint = !self.state.first_visible_paint.replace(true);
             if first_visible_paint {
-                super::cef_open_trace!(&format!("FIRST_VISIBLE_ON_PAINT id={}", self.state.trace_id));
+                let pump_id = runtime::active_pump_id();
+                super::cef_open_trace!(&format!(
+                    "FIRST_VISIBLE_ON_PAINT id={} active_pump_id={pump_id:?}",
+                    self.state.trace_id
+                ));
             }
             // Copy only the dirty rects CEF reported (full copy on resize),
             // instead of memcpy-ing the whole frame on every paint.
