@@ -607,7 +607,8 @@ wrap_render_handler! {
             let first_visible_paint = !self.state.first_visible_paint.replace(true);
             if first_visible_paint {
                 let pump_id = runtime::active_pump_id();
-                super::cef_open_trace!(&format!(
+                runtime::mark_first_frame_in_active_pump(self.state.trace_id);
+                runtime::buffer_first_frame_trace(format!(
                     "FIRST_VISIBLE_ON_PAINT id={} active_pump_id={pump_id:?}",
                     self.state.trace_id
                 ));
@@ -616,7 +617,7 @@ wrap_render_handler! {
             // instead of memcpy-ing the whole frame on every paint.
             frame.blit(pixels, width, height, &paint.dirty_rects);
             if first_visible_paint {
-                super::cef_open_trace!(&format!(
+                runtime::buffer_first_frame_trace(format!(
                     "FIRST_FRAME_CPU_COPY_DONE id={} size={}x{} dirty_rects={}",
                     self.state.trace_id,
                     width,
@@ -629,14 +630,14 @@ wrap_render_handler! {
             drop(frame);
             if first_visible_paint {
                 super::mark_first_frame_trace_pending();
-                super::cef_open_trace!(&format!(
+                runtime::buffer_first_frame_trace(format!(
                     "FIRST_FRAME_INVALIDATE_BEGIN id={} revision={frame_revision}",
                     self.state.trace_id,
                 ));
             }
             (self.state.invalidate)();
             if first_visible_paint {
-                super::cef_open_trace!(&format!(
+                runtime::buffer_first_frame_trace(format!(
                     "FIRST_FRAME_INVALIDATE_RETURN id={} revision={frame_revision}",
                     self.state.trace_id,
                 ));
@@ -710,6 +711,7 @@ wrap_load_handler! {
             }
             let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
             super::cef_open_trace!(&format!("MAIN_LOAD_END id={}", self.trace_id));
+            runtime::flush_first_frame_trace();
             let url = CefString::from(&frame.url()).to_string();
             let (can_go_back, can_go_forward) = browser
                 .map(|browser| (browser.can_go_back() != 0, browser.can_go_forward() != 0))

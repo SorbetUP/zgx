@@ -366,6 +366,7 @@ impl WebViewBackend for CefWebView {
 impl Drop for CefWebView {
     fn drop(&mut self) {
         super::cef_trace!("WEBVIEW_BACKEND_DROP");
+        super::clear_first_frame_pump_trace(self.0.trace_id);
         self.0.lifecycle.set(BrowserLifecycle::Closing);
         if let Some(creation_id) = self.0.creation_id.take() {
             runtime::browser_creation_cancelled(creation_id);
@@ -1079,7 +1080,7 @@ pub(super) fn backend(
     let url: CefString = initial_url.as_deref().unwrap_or("about:blank").into();
     let mut context = context;
     let mut extra_info = super::bridge::extra_info(web.options());
-    super::arm_first_frame_pump_trace();
+    super::arm_first_frame_pump_trace(creation_id);
     super::cef_open_trace!(&format!(
         "CREATE_BROWSER_CALL_BEGIN id={creation_id} initial_url={}",
         initial_url.is_some()
@@ -1097,6 +1098,7 @@ pub(super) fn backend(
         accepted != 0
     ));
     if accepted == 0 {
+        super::clear_first_frame_pump_trace(creation_id);
         super::cef_trace!(&format!("CEF_CREATE_REJECTED id={creation_id}"));
         runtime::browser_creation_failed(creation_id);
         page.creation_id.set(None);

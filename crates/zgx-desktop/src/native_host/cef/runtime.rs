@@ -39,6 +39,8 @@ static BROWSERS: OnceLock<Mutex<BrowserTracker>> = OnceLock::new();
 #[cfg(debug_assertions)]
 static OPEN_TRACE_EPOCH: OnceLock<Instant> = OnceLock::new();
 #[cfg(debug_assertions)]
+static FIRST_FRAME_TRACE_EVENTS: OnceLock<Mutex<Vec<(u64, String)>>> = OnceLock::new();
+#[cfg(debug_assertions)]
 static OPEN_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
 #[cfg(debug_assertions)]
 static OPEN_TRACE_MODE: OnceLock<String> = OnceLock::new();
@@ -195,11 +197,25 @@ pub(super) fn trace_open_impl(message: &str) {
     if !open_trace_message_enabled(mode, message) {
         return;
     }
-    let elapsed = OPEN_TRACE_EPOCH.get_or_init(Instant::now).elapsed();
     // Use the same host clock as zgx_gpu::present_log so CEF callbacks and
     // native/GPU presentation records can be merged without relying on
     // millisecond-resolution wall-clock timestamps or per-process epochs.
     let host_ns = zgx_gpu::present_log::now_ns();
+    trace_open_impl_at(host_ns, message);
+}
+
+#[cfg(debug_assertions)]
+fn trace_open_impl_at(host_ns: u64, message: &str) {
+    if !trace_open_enabled() {
+        return;
+    }
+    let mode = OPEN_TRACE_MODE.get_or_init(|| {
+        std::env::var("ZGX_CEF_OPEN_TRACE_MODE").unwrap_or_else(|_| "verbose".into())
+    });
+    if !open_trace_message_enabled(mode, message) {
+        return;
+    }
+    let elapsed = OPEN_TRACE_EPOCH.get_or_init(Instant::now).elapsed();
     let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis())
@@ -217,6 +233,38 @@ pub(super) fn trace_open_impl(message: &str) {
     // cross-process line interleaving when Chromium helpers emit callbacks.
     zgx_gpu::present_log::append_trace_record(&line);
 }
+
+/// Keep first-frame milestones in memory so the diagnostic file writes do
+/// not run inside CEF's message-pump callback or delay the first composition.
+#[cfg(debug_assertions)]
+pub(super) fn buffer_first_frame_trace(message: impl Into<String>) {
+    if !trace_open_enabled() {
+        return;
+    }
+    FIRST_FRAME_TRACE_EVENTS
+        .get_or_init(|| Mutex::new(Vec::with_capacity(8)))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push((zgx_gpu::present_log::now_ns(), message.into()));
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn flush_first_frame_trace() {
+    let Some(events) = FIRST_FRAME_TRACE_EVENTS.get() else {
+        return;
+    };
+    let mut events = std::mem::take(&mut *events.lock().unwrap_or_else(|p| p.into_inner()));
+    events.sort_by_key(|(host_ns, _)| *host_ns);
+    for (host_ns, message) in events {
+        trace_open_impl_at(host_ns, &message);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+pub(super) fn buffer_first_frame_trace(_message: impl Into<String>) {}
+
+#[cfg(not(debug_assertions))]
+pub(super) fn flush_first_frame_trace() {}
 
 #[cfg(debug_assertions)]
 fn open_trace_mode() -> &'static str {
@@ -283,10 +331,10 @@ pub(super) fn dump_pump_trace_at_first_load_start() {
 }
 
 fn open_trace_message_enabled(mode: &str, message: &str) -> bool {
-    // Pump begin/end records are emitted only from a bounded per-browser trace
-    // window (see `take_first_frame_pump_trace_slot`). Keep their paired
-    // identity and duration even in low-volume milestone mode.
-    if message.starts_with("PUMP_WORK_BEGIN id=") || message.starts_with("PUMP_WORK_END id=") {
+    // Exactly one pump record is emitted for the pump which delivered the
+    // selected browser's first visible OnPaint. Unlike logging every pump,
+    // this gives a direct callback-to-work correlation with negligible I/O.
+    if message.starts_with("FIRST_FRAME_CONTAINING_PUMP ") {
         return true;
     }
     if mode == "diagnostic" {
@@ -408,6 +456,12 @@ thread_local! {
     // particular pump call instead of inferring it from nearby timestamps.
     #[cfg(debug_assertions)]
     static ACTIVE_PUMP_ID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(debug_assertions)]
+    static ACTIVE_PUMP_START_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg(debug_assertions)]
+    static ACTIVE_PUMP_CPU_START_NS: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
+    #[cfg(debug_assertions)]
+    static ACTIVE_PUMP_FIRST_FRAME_BROWSER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PROCESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(target_os = "windows")]
     static WINDOWS_MAIN_ARGS: RefCell<Option<cef::MainArgs>> = const { RefCell::new(None) };
@@ -1009,9 +1063,8 @@ pub(super) fn pump() {
         count.set(next);
         next
     });
-    let trace_first_frame_pump = super::take_first_frame_pump_trace_slot();
-    #[cfg(target_os = "macos")]
-    let thread_cpu_started = trace_first_frame_pump.then(thread_cpu_time_ns).flatten();
+    #[cfg(debug_assertions)]
+    let mut first_frame_pump_measurement = None;
     #[cfg(debug_assertions)]
     if pump_number <= 32 {
         super::cef_trace!(&format!("PUMP begin n={pump_number}"));
@@ -1027,36 +1080,63 @@ pub(super) fn pump() {
     }
     RUNTIME.with(|runtime| {
         let initialized = runtime.borrow().is_some();
-        if trace_first_frame_pump {
-            super::cef_open_trace!(&format!(
-                "PUMP_WORK_BEGIN id={pump_number} runtime_initialized={initialized}"
-            ));
-        }
         if initialized {
             #[cfg(debug_assertions)]
-            ACTIVE_PUMP_ID.with(|active| active.set(pump_number));
+            {
+                ACTIVE_PUMP_ID.with(|active| active.set(pump_number));
+                ACTIVE_PUMP_START_NS.with(|start| start.set(zgx_gpu::present_log::now_ns()));
+                ACTIVE_PUMP_FIRST_FRAME_BROWSER.with(|browser| browser.set(0));
+                #[cfg(target_os = "macos")]
+                let trace_armed = super::first_frame_trace_target_armed();
+                #[cfg(target_os = "macos")]
+                ACTIVE_PUMP_CPU_START_NS.with(|start| {
+                    start.set(trace_armed.then(thread_cpu_time_ns).flatten())
+                });
+            }
+            #[cfg(debug_assertions)]
+            let cef_call_started = std::time::Instant::now();
             cef::do_message_loop_work();
             #[cfg(debug_assertions)]
-            ACTIVE_PUMP_ID.with(|active| active.set(0));
+            {
+                let first_frame_browser =
+                    ACTIVE_PUMP_FIRST_FRAME_BROWSER.with(std::cell::Cell::get);
+                if first_frame_browser != 0 {
+                    let start_ns = ACTIVE_PUMP_START_NS.with(std::cell::Cell::get);
+                    let elapsed_us = cef_call_started.elapsed().as_micros();
+                    let end_ns = zgx_gpu::present_log::now_ns();
+                    #[cfg(target_os = "macos")]
+                    let thread_cpu_elapsed_us = ACTIVE_PUMP_CPU_START_NS
+                        .with(std::cell::Cell::get)
+                        .zip(thread_cpu_time_ns())
+                        .map(|(start, end)| end.saturating_sub(start) / 1_000);
+                    #[cfg(not(target_os = "macos"))]
+                    let thread_cpu_elapsed_us: Option<u128> = None;
+                    first_frame_pump_measurement = Some((
+                        first_frame_browser,
+                        start_ns,
+                        end_ns,
+                        elapsed_us,
+                        thread_cpu_elapsed_us,
+                    ));
+                }
+                ACTIVE_PUMP_ID.with(|active| active.set(0));
+                ACTIVE_PUMP_START_NS.with(|start| start.set(0));
+                ACTIVE_PUMP_CPU_START_NS.with(|start| start.set(None));
+                ACTIVE_PUMP_FIRST_FRAME_BROWSER.with(|browser| browser.set(0));
+            }
         }
     });
-    let elapsed_us = pump_started.elapsed().as_micros();
-    #[cfg(target_os = "macos")]
-    let thread_cpu_elapsed_us = thread_cpu_started
-        .zip(thread_cpu_time_ns())
-        .map(|(start, end)| end.saturating_sub(start) / 1_000);
     #[cfg(debug_assertions)]
-    record_pump_trace(PumpTraceKind::Work { elapsed_us });
-    if trace_first_frame_pump {
-        #[cfg(target_os = "macos")]
-        super::cef_open_trace!(&format!(
-            "PUMP_WORK_END id={pump_number} elapsed_us={elapsed_us} thread_cpu_us={thread_cpu_elapsed_us:?}"
-        ));
-        #[cfg(not(target_os = "macos"))]
-        super::cef_open_trace!(&format!(
-            "PUMP_WORK_END id={pump_number} elapsed_us={elapsed_us} thread_cpu_us=unavailable"
+    if let Some((browser_id, start_ns, end_ns, elapsed_us, thread_cpu_elapsed_us)) =
+        first_frame_pump_measurement
+    {
+        buffer_first_frame_trace(format!(
+            "FIRST_FRAME_CONTAINING_PUMP id={pump_number} browser_id={browser_id} start_host_ns={start_ns} end_host_ns={end_ns} elapsed_us={elapsed_us} thread_cpu_us={thread_cpu_elapsed_us:?}"
         ));
     }
+    let elapsed_us = pump_started.elapsed().as_micros();
+    #[cfg(debug_assertions)]
+    record_pump_trace(PumpTraceKind::Work { elapsed_us });
     PUMPING.with(|pumping| pumping.set(false));
     if PUMP_DEFERRED.with(take_deferred_pump) {
         super::cef_trace!("PUMP deferred request scheduled after return");
@@ -1093,6 +1173,18 @@ pub(super) fn active_pump_id() -> Option<usize> {
     #[cfg(not(debug_assertions))]
     None
 }
+
+/// Correlate the first visible paint with the exact explicit CEF pump that
+/// delivered it. The browser ID must be the currently armed trace target.
+#[cfg(debug_assertions)]
+pub(super) fn mark_first_frame_in_active_pump(browser_id: u64) {
+    if active_pump_id().is_some() && super::first_frame_pump_trace_targets(browser_id) {
+        ACTIVE_PUMP_FIRST_FRAME_BROWSER.with(|active| active.set(browser_id));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+pub(super) fn mark_first_frame_in_active_pump(_browser_id: u64) {}
 
 fn enter_pump(pumping: &std::cell::Cell<bool>) -> bool {
     if pumping.get() {
@@ -1533,6 +1625,7 @@ pub(super) fn shutdown() -> Result<(), String> {
         return Err("CEF shutdown requested while browser creation or closure is pending".into());
     }
     super::cef_open_trace!("CEF_SHUTDOWN_CALL_BEGIN");
+    flush_first_frame_trace();
     super::cef_trace!("CEF_SHUTDOWN");
     SHUTDOWN_COMPLETE.store(true, std::sync::atomic::Ordering::Release);
     SCHEDULER.with(|scheduler| {
@@ -1559,6 +1652,10 @@ mod tests {
 
     #[test]
     fn milestone_trace_suppresses_hot_pump_noise_but_keeps_scheduling_outliers() {
+        assert!(super::open_trace_message_enabled(
+            "milestones",
+            "FIRST_FRAME_CONTAINING_PUMP id=7 browser_id=4 elapsed_us=600"
+        ));
         assert!(!super::open_trace_message_enabled(
             "milestones",
             "PUMP_WORK_BEGIN runtime_initialized=true"
@@ -1664,6 +1761,10 @@ mod tests {
         assert!(super::open_trace_message_enabled(
             "diagnostic",
             "CEF_PUMP_DIAGNOSTIC count=0 retained=0 dropped=0 records="
+        ));
+        assert!(super::open_trace_message_enabled(
+            "diagnostic",
+            "FIRST_FRAME_CONTAINING_PUMP id=7 browser_id=4 elapsed_us=600"
         ));
         // Existing milestone mode contract remains unchanged.
         assert!(!super::open_trace_message_enabled(
