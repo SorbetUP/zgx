@@ -8,6 +8,39 @@ mod runtime;
 use zgx::web_view::PageViews;
 
 #[cfg(debug_assertions)]
+static FIRST_FRAME_TRACE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(debug_assertions)]
+pub(crate) fn first_frame_trace_pending() -> bool {
+    FIRST_FRAME_TRACE_PENDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn first_frame_trace_pending() -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn mark_first_frame_trace_pending() {
+    FIRST_FRAME_TRACE_PENDING.store(
+        trace_open_enabled(),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn mark_first_frame_trace_pending() {}
+
+#[cfg(debug_assertions)]
+pub(crate) fn clear_first_frame_trace_pending() {
+    FIRST_FRAME_TRACE_PENDING.store(false, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn clear_first_frame_trace_pending() {}
+
+#[cfg(debug_assertions)]
 macro_rules! cef_trace {
     ($message:expr $(,)?) => {
         $crate::native_host::cef::trace_close_race($message)

@@ -3223,7 +3223,9 @@ impl Host {
         let mut scene = scene.borrow_mut();
         let report = scene.flush();
         #[cfg(feature = "cef")]
-        if !report.damage.is_empty() {
+        if !report.damage.is_empty()
+            && crate::native_host::cef::first_frame_trace_pending()
+        {
             crate::native_host::cef::cef_open_trace!(&format!(
                 "ZGX_SCENE_FLUSH damage_rects={} frame_paced={} present_ready={} frame_arrived={} frame_interval_ns={}",
                 report.damage.len(),
@@ -8507,11 +8509,21 @@ impl WindowManager {
             Event::CefMessagePump(sequence, deadline) => {
                 #[cfg(debug_assertions)]
                 crate::native_host::cef::trace_pump_event_delivered(sequence);
+                if crate::native_host::cef::first_frame_trace_pending() {
+                    crate::native_host::cef::cef_open_trace!(&format!(
+                        "ZGX_CEF_PUMP_EVENT_BEGIN sequence={sequence}"
+                    ));
+                }
                 crate::native_host::cef::cef_open_trace!(&format!(
                     "PUMP_EVENT_DELIVER sequence={sequence}"
                 ));
                 crate::native_host::cef::cef_trace!(&format!("EVENT_CEF_PUMP sequence={sequence}"));
                 self.cef_pump_request(sequence, deadline);
+                if crate::native_host::cef::first_frame_trace_pending() {
+                    crate::native_host::cef::cef_open_trace!(&format!(
+                        "ZGX_CEF_PUMP_EVENT_END sequence={sequence}"
+                    ));
+                }
             }
             #[cfg(feature = "audio")]
             Event::AudioVoicesEnded => crate::audio::voices_ended(),
@@ -8759,7 +8771,7 @@ impl WindowManager {
             #[cfg(target_os = "macos")]
             Event::Frame(token, frame) => {
                 #[cfg(feature = "cef")]
-                {
+                if crate::native_host::cef::first_frame_trace_pending() {
                     let now = std::time::Instant::now();
                     let age_ns = now
                         .checked_duration_since(frame.time)
@@ -8788,10 +8800,12 @@ impl WindowManager {
                         // `about_to_wait` runs next in this same loop pass,
                         // stepping the woken animations and painting once.
                         #[cfg(feature = "cef")]
-                        crate::native_host::cef::cef_open_trace!(&format!(
-                            "ZGX_DISPLAY_FRAME_DELIVER index={} paced=false",
-                            frame.index,
-                        ));
+                        if crate::native_host::cef::first_frame_trace_pending() {
+                            crate::native_host::cef::cef_open_trace!(&format!(
+                                "ZGX_DISPLAY_FRAME_DELIVER index={} paced=false",
+                                frame.index,
+                            ));
+                        }
                         host.deliver_frame(frame);
                     }
                 }
@@ -8949,6 +8963,14 @@ impl WindowManager {
         }
     }
     fn about_to_wait_turn(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(feature = "cef")]
+        if crate::native_host::cef::first_frame_trace_pending() {
+            crate::native_host::cef::cef_open_trace!(&format!(
+                "ZGX_ABOUT_TO_WAIT_BEGIN hosts={} active={}",
+                self.hosts.len(),
+                self.active,
+            ));
+        }
         #[cfg(feature = "cef")]
         if let Some((sequence, deadline)) = self.cef_deadline.get()
             && deadline <= std::time::Instant::now()
@@ -9125,12 +9147,20 @@ impl WindowManager {
                 return;
             }
 
+            #[cfg(feature = "cef")]
+            if crate::native_host::cef::first_frame_trace_pending() {
+                crate::native_host::cef::cef_open_trace!("ZGX_HOST_UPDATE_BEGIN");
+            }
             match host.update() {
                 Ok(pending) => ready |= pending,
                 Err(e) => {
                     self.fail(event_loop, e);
                     return;
                 }
+            }
+            #[cfg(feature = "cef")]
+            if crate::native_host::cef::first_frame_trace_pending() {
+                crate::native_host::cef::cef_open_trace!("ZGX_HOST_UPDATE_END");
             }
             host.arm_trim_without_frames();
             #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
@@ -9181,6 +9211,21 @@ impl WindowManager {
                 menu_bar
             })
             .min();
+        #[cfg(feature = "cef")]
+        if crate::native_host::cef::first_frame_trace_pending() {
+            let now = std::time::Instant::now();
+            let wait_ns = deadline
+                .map(|at| {
+                    if at >= now {
+                        at.duration_since(now).as_nanos() as i128
+                    } else {
+                        -(now.duration_since(at).as_nanos() as i128)
+                    }
+                });
+            crate::native_host::cef::cef_open_trace!(&format!(
+                "ZGX_CONTROL_FLOW ready={ready} wait_ns={wait_ns:?}"
+            ));
+        }
         event_loop.set_control_flow(if ready {
             ControlFlow::Poll
         } else if let Some(deadline) = deadline {

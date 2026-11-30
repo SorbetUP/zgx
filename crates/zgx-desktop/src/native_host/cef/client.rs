@@ -624,6 +624,7 @@ wrap_render_handler! {
             let frame_revision = frame.revision;
             drop(frame);
             if first_visible_paint {
+                super::mark_first_frame_trace_pending();
                 super::cef_open_trace!(&format!(
                     "FIRST_FRAME_INVALIDATE_BEGIN id={} revision={frame_revision}",
                     self.state.trace_id,
