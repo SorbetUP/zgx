@@ -593,6 +593,35 @@ fn permission_key(origin: &str, permission: &str) -> String {
 wrap_browser_process_handler! {
     struct PumpHandler { schedule: Arc<dyn Fn(i64)> }
     impl BrowserProcessHandler {
+    fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
+        // Opt-in development trace only. Do not log argv or user data: only the
+        // CEF child process type and the browser-process monotonic timestamp.
+        #[cfg(debug_assertions)]
+        if super::trace_open_enabled() {
+            let process_type = command_line
+                .and_then(|line| {
+                    let name = CefString::from("type");
+                    if line.has_switch(Some(&name)) == 0 {
+                        return None;
+                    }
+                    let value = line.switch_value(Some(&name));
+                    Some(CefString::from(&value).to_string())
+                })
+                .filter(|value| {
+                    matches!(
+                        value.as_str(),
+                        "renderer" | "gpu-process" | "utility" | "zygote"
+                    )
+                })
+                .unwrap_or_else(|| "other".to_owned());
+            super::cef_open_trace!(&format!(
+                "CEF_CHILD_PROCESS_PRE_LAUNCH process_type={process_type} pid={} host_ns={}",
+                std::process::id(),
+                zgx_gpu::present_log::now_ns(),
+            ));
+        }
+    }
+
     fn on_schedule_message_pump_work(&self, delay_ms: i64) {
         #[cfg(debug_assertions)]
         record_pump_trace(PumpTraceKind::CefRequest { delay_ms });
