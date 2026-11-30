@@ -385,6 +385,9 @@ fn open_trace_message_enabled(mode: &str, message: &str) -> bool {
     if message.starts_with("FIRST_FRAME_CONTAINING_PUMP ") {
         return true;
     }
+    if message.starts_with("CEF_CHILD_PROCESS_PRE_LAUNCH ") {
+        return true;
+    }
     if mode == "diagnostic" {
         // These events are captured as fixed-size records in memory and
         // emitted once at first main-frame LoadStart.
@@ -1863,6 +1866,10 @@ mod tests {
         assert!(super::open_trace_message_enabled(
             "milestones",
             "AFTER_CREATED id=7"
+        ));
+        assert!(super::open_trace_message_enabled(
+            "milestones",
+            "CEF_CHILD_PROCESS_PRE_LAUNCH process_type=renderer pid=42 host_ns=10"
         ));
         assert!(super::open_trace_message_enabled(
             "verbose",
