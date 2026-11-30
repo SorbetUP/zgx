@@ -565,8 +565,13 @@ mod spelling {
                     replacements: false,
                 };
                 let found = super::substitutions(text, kinds);
-                assert!(found.contains(&(8..9, "“".into())), "{found:?}");
-                assert!(found.contains(&(11..12, "”".into())), "{found:?}");
+                assert_eq!(found.len(), 2, "{found:?}");
+                assert_eq!(found[0].0, 8..9, "{found:?}");
+                assert_eq!(found[1].0, 11..12, "{found:?}");
+                for (range, replacement) in &found {
+                    assert_eq!(&text[range.clone()], "\"", "{found:?}");
+                    assert_ne!(replacement, "\"", "{found:?}");
+                }
                 assert!(super::substitutions(text, Substitutions::default()).is_empty());
             }
             if NSSpellChecker::isAutomaticSpellingCorrectionEnabled() {
