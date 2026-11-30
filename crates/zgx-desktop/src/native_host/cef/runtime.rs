@@ -1010,6 +1010,8 @@ pub(super) fn pump() {
         next
     });
     let trace_first_frame_pump = super::take_first_frame_pump_trace_slot();
+    #[cfg(target_os = "macos")]
+    let thread_cpu_started = trace_first_frame_pump.then(thread_cpu_time_ns).flatten();
     #[cfg(debug_assertions)]
     if pump_number <= 32 {
         super::cef_trace!(&format!("PUMP begin n={pump_number}"));
@@ -1039,11 +1041,20 @@ pub(super) fn pump() {
         }
     });
     let elapsed_us = pump_started.elapsed().as_micros();
+    #[cfg(target_os = "macos")]
+    let thread_cpu_elapsed_us = thread_cpu_started
+        .zip(thread_cpu_time_ns())
+        .map(|(start, end)| end.saturating_sub(start) / 1_000);
     #[cfg(debug_assertions)]
     record_pump_trace(PumpTraceKind::Work { elapsed_us });
     if trace_first_frame_pump {
+        #[cfg(target_os = "macos")]
         super::cef_open_trace!(&format!(
-            "PUMP_WORK_END id={pump_number} elapsed_us={elapsed_us}"
+            "PUMP_WORK_END id={pump_number} elapsed_us={elapsed_us} thread_cpu_us={thread_cpu_elapsed_us:?}"
+        ));
+        #[cfg(not(target_os = "macos"))]
+        super::cef_open_trace!(&format!(
+            "PUMP_WORK_END id={pump_number} elapsed_us={elapsed_us} thread_cpu_us=unavailable"
         ));
     }
     PUMPING.with(|pumping| pumping.set(false));
@@ -1051,6 +1062,21 @@ pub(super) fn pump() {
         super::cef_trace!("PUMP deferred request scheduled after return");
         schedule_work(0);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn thread_cpu_time_ns() -> Option<u128> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_THREAD_CPUTIME_ID is supported by Darwin and measures CPU
+    // consumed by the calling thread, letting the trace distinguish CEF work
+    // from time descheduled while inside the external-pump call.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    (result == 0).then(|| {
+        (time.tv_sec.max(0) as u128) * 1_000_000_000 + time.tv_nsec.max(0) as u128
+    })
 }
 
 /// Return the ID of the CEF message-loop invocation currently executing on
