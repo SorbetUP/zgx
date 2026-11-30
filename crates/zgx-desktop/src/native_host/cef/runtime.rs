@@ -1244,6 +1244,19 @@ pub(super) fn pump() {
     }
 }
 
+pub(super) fn is_pumping() -> bool {
+    PUMPING.with(std::cell::Cell::get)
+}
+
+/// Diagnostic-only CEF runtime initialization. It deliberately creates no
+/// RequestContext or browser; callers must invoke it on the application UI
+/// thread, after execute_process and outside a CEF callback.
+pub(super) fn warmup() -> Result<bool, String> {
+    let already_initialized = RUNTIME.with(|runtime| runtime.borrow().is_some());
+    initialize()?;
+    Ok(!already_initialized)
+}
+
 #[cfg(target_os = "macos")]
 fn thread_cpu_time_ns() -> Option<u128> {
     let mut time = libc::timespec {

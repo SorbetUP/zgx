@@ -235,6 +235,75 @@ enum Event {
     #[cfg(feature = "audio")]
     AudioVoicesEnded,
 }
+
+/// An opt-in diagnostic experiment: initialize CEF after ZGX's first
+/// presentation, without creating a request context or browser.
+#[cfg(all(feature = "cef", target_os = "macos", debug_assertions))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CefRuntimeWarmup {
+    Disabled,
+    AwaitingFirstPresent(std::time::Duration),
+    Scheduled(std::time::Instant),
+    Done,
+}
+
+#[cfg(all(feature = "cef", target_os = "macos", debug_assertions))]
+impl CefRuntimeWarmup {
+    fn from_env() -> Self {
+        let Ok(value) = std::env::var("ZGX_CEF_WARMUP_AFTER_FIRST_PRESENT_MS") else {
+            return Self::Disabled;
+        };
+        match value.parse::<u64>() {
+            Ok(ms) if ms <= 30_000 => {
+                Self::AwaitingFirstPresent(std::time::Duration::from_millis(ms))
+            }
+            _ => {
+                eprintln!(
+                    "zgx: ignoring invalid ZGX_CEF_WARMUP_AFTER_FIRST_PRESENT_MS (expected 0..=30000)"
+                );
+                Self::Disabled
+            }
+        }
+    }
+
+    fn deadline(
+        &mut self,
+        now: std::time::Instant,
+        first_present: bool,
+    ) -> Option<std::time::Instant> {
+        match *self {
+            Self::AwaitingFirstPresent(delay) if first_present => {
+                let due = now + delay;
+                *self = Self::Scheduled(due);
+                Some(due)
+            }
+            Self::Scheduled(due) => Some(due),
+            Self::Disabled | Self::AwaitingFirstPresent(_) | Self::Done => None,
+        }
+    }
+
+    fn take_due(&mut self, now: std::time::Instant, pump_active: bool) -> bool {
+        let Self::Scheduled(due) = *self else {
+            return false;
+        };
+        if due > now {
+            return false;
+        }
+        if pump_active {
+            *self = Self::Scheduled(now + std::time::Duration::from_millis(1));
+            return false;
+        }
+        *self = Self::Done;
+        true
+    }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        match self {
+            Self::Scheduled(due) => Some(*due),
+            Self::Disabled | Self::AwaitingFirstPresent(_) | Self::Done => None,
+        }
+    }
+}
 /// Commands are queued onto the UI thread; the operating system may decline requests.
 #[derive(Debug)]
 enum WindowCommand {
@@ -1309,6 +1378,8 @@ impl Application {
             cef_quit_requested,
             #[cfg(all(feature = "cef", debug_assertions))]
             cef_quit_wait_logged,
+            #[cfg(all(feature = "cef", target_os = "macos", debug_assertions))]
+            cef_runtime_warmup: CefRuntimeWarmup::from_env(),
         };
         let run_result = event_loop.run_app(&mut host);
         #[cfg(feature = "cef")]
@@ -7623,6 +7694,8 @@ struct WindowManager {
     cef_quit_requested: Rc<Cell<bool>>,
     #[cfg(all(feature = "cef", debug_assertions))]
     cef_quit_wait_logged: Rc<Cell<bool>>,
+    #[cfg(all(feature = "cef", target_os = "macos", debug_assertions))]
+    cef_runtime_warmup: CefRuntimeWarmup,
 }
 impl WindowManager {
     /// A window event, handled now.
@@ -8977,6 +9050,37 @@ impl WindowManager {
         {
             self.cef_pump_request(sequence, deadline);
         }
+        #[cfg(all(feature = "cef", target_os = "macos", debug_assertions))]
+        {
+            let now = std::time::Instant::now();
+            let due = self
+                .cef_runtime_warmup
+                .deadline(now, FIRST_PRESENT.is_completed())
+                .is_some_and(|deadline| deadline <= now)
+                && self
+                    .cef_runtime_warmup
+                    .take_due(now, crate::native_host::cef::is_pumping());
+            if due && !self.cef_quit_requested.get() {
+                if crate::native_host::cef::has_browsers() {
+                    crate::native_host::cef::cef_open_trace!(
+                        "CEF_RUNTIME_WARMUP_SKIPPED browser_or_creation_pending=true"
+                    );
+                } else {
+                    crate::native_host::cef::cef_open_trace!("CEF_RUNTIME_WARMUP_BEGIN");
+                    let result = crate::native_host::cef::warmup_runtime();
+                    match result {
+                        Ok(initialized_now) => {
+                            crate::native_host::cef::cef_open_trace!(&format!(
+                                "CEF_RUNTIME_WARMUP_RETURN ok=true initialized_now={initialized_now} browser_count=0"
+                            ))
+                        }
+                        Err(error) => crate::native_host::cef::cef_open_trace!(&format!(
+                            "CEF_RUNTIME_WARMUP_RETURN ok=false error={error:?}"
+                        )),
+                    }
+                }
+            }
+        }
         #[cfg(feature = "cef")]
         if self.cef_quit_requested.get() && !crate::native_host::cef::has_browsers() {
             event_loop.exit();
@@ -9035,7 +9139,19 @@ impl WindowManager {
                 {
                     None
                 }
-            });
+            })
+            .into_iter()
+            .chain({
+                #[cfg(all(feature = "cef", target_os = "macos", debug_assertions))]
+                {
+                    self.cef_runtime_warmup.next_deadline()
+                }
+                #[cfg(not(all(feature = "cef", target_os = "macos", debug_assertions)))]
+                {
+                    None
+                }
+            })
+            .min();
             event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
             return;
         }
@@ -9209,6 +9325,16 @@ impl WindowManager {
                 #[cfg(not(target_os = "macos"))]
                 let menu_bar = None;
                 menu_bar
+            })
+            .chain({
+                #[cfg(all(feature = "cef", target_os = "macos", debug_assertions))]
+                {
+                    self.cef_runtime_warmup.next_deadline()
+                }
+                #[cfg(not(all(feature = "cef", target_os = "macos", debug_assertions)))]
+                {
+                    None
+                }
             })
             .min();
         #[cfg(feature = "cef")]
@@ -10289,6 +10415,38 @@ mod tests {
         assert_eq!(pending, None, "an obsolete event cannot restore its timer");
         assert_eq!(cef_pump_delay(250), Duration::from_millis(33));
         assert_eq!(cef_pump_delay(0), Duration::ZERO);
+    }
+
+    #[cfg(all(feature = "cef", target_os = "macos", debug_assertions))]
+    #[test]
+    fn cef_runtime_warmup_waits_for_first_present_and_is_one_shot() {
+        use super::CefRuntimeWarmup;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let delay = Duration::from_millis(500);
+        let mut state = CefRuntimeWarmup::AwaitingFirstPresent(delay);
+        assert_eq!(state.deadline(start, false), None);
+        let due = state.deadline(start, true).unwrap();
+        assert_eq!(due, start + delay);
+        assert!(!state.take_due(due - Duration::from_nanos(1), false));
+        assert!(state.take_due(due, false));
+        assert_eq!(state.next_deadline(), None);
+        assert!(!state.take_due(due + delay, false));
+    }
+
+    #[cfg(all(feature = "cef", target_os = "macos", debug_assertions))]
+    #[test]
+    fn cef_runtime_warmup_defers_while_a_cef_pump_is_active() {
+        use super::CefRuntimeWarmup;
+        use std::time::{Duration, Instant};
+
+        let due = Instant::now();
+        let mut state = CefRuntimeWarmup::Scheduled(due);
+        assert!(!state.take_due(due, true));
+        let retry = state.next_deadline().unwrap();
+        assert_eq!(retry, due + Duration::from_millis(1));
+        assert!(state.take_due(retry, false));
     }
 
     #[test]

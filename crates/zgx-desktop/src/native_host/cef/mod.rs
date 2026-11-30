@@ -182,6 +182,18 @@ pub(crate) fn page_views(
 pub(crate) fn pump() {
     runtime::pump();
 }
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub(crate) fn warmup_runtime() -> Result<bool, String> {
+    runtime::warmup()
+}
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub(crate) fn is_pumping() -> bool {
+    runtime::is_pumping()
+}
+#[cfg(not(all(target_os = "macos", debug_assertions)))]
+pub(crate) fn is_pumping() -> bool {
+    false
+}
 pub(crate) fn close_deferred_browsers() {
     runtime::close_deferred_browsers();
 }
