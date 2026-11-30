@@ -10,6 +10,18 @@ const SCRIPTS_KEY: &str = "zgx_user_scripts";
 const MESSAGE_NAME: &str = "zgx-webview-message";
 const DIAGNOSTIC_MESSAGE_NAME: &str = "zgx-renderer-lifecycle-diagnostic";
 
+fn renderer_lifecycle_payload(
+    event: &str,
+    browser_id: i32,
+    renderer_pid: u32,
+    renderer_host_ns: u64,
+    main_frame: bool,
+) -> String {
+    format!(
+        "{event} browser={browser_id} renderer_pid={renderer_pid} renderer_host_ns={renderer_host_ns} main_frame={main_frame}"
+    )
+}
+
 /// Send only renderer lifecycle metadata to the browser process for opt-in
 /// diagnostics. A sandboxed renderer must not write trace files itself.
 fn renderer_lifecycle_trace(browser: &mut Browser, event: &str, main_frame: bool) {
@@ -28,12 +40,14 @@ fn renderer_lifecycle_trace(browser: &mut Browser, event: &str, main_frame: bool
         if arguments.set_size(1) == 0 {
             return;
         }
-        let value: CefString = format!(
-            "{event} browser={} main_frame={main_frame}",
-            browser.identifier()
-        )
-        .as_str()
-        .into();
+        let payload = renderer_lifecycle_payload(
+            event,
+            browser.identifier(),
+            std::process::id(),
+            zgx_gpu::present_log::now_ns(),
+            main_frame,
+        );
+        let value: CefString = payload.as_str().into();
         if arguments.set_string(0, Some(&value)) != 0 {
             if let Some(frame) = browser.main_frame() {
                 frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
@@ -473,7 +487,8 @@ pub(super) fn diagnostic_message_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_script, diagnostic_message_name, encode_script, message_name, resolve_frame_origin,
+        decode_script, diagnostic_message_name, encode_script, message_name,
+        renderer_lifecycle_payload, resolve_frame_origin,
     };
 
     #[test]
@@ -482,6 +497,10 @@ mod tests {
         assert_eq!(
             diagnostic_message_name(),
             "zgx-renderer-lifecycle-diagnostic"
+        );
+        assert_eq!(
+            renderer_lifecycle_payload("renderer-context-created", 7, 42, 123456, true),
+            "renderer-context-created browser=7 renderer_pid=42 renderer_host_ns=123456 main_frame=true"
         );
     }
 
