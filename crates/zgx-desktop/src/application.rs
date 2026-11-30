@@ -9067,18 +9067,26 @@ impl WindowManager {
                     );
                 } else {
                     crate::native_host::cef::cef_open_trace!("CEF_RUNTIME_WARMUP_BEGIN");
+                    let warmup_started = std::time::Instant::now();
+                    let warmup_cpu_started = crate::native_host::cef::event_loop_thread_cpu_time_ns();
                     let result = crate::native_host::cef::warmup_runtime();
+                    let warmup_wall_us = warmup_started.elapsed().as_micros();
+                    let warmup_thread_cpu_us = warmup_cpu_started
+                        .zip(crate::native_host::cef::event_loop_thread_cpu_time_ns())
+                        .map(|(start, end)| end.saturating_sub(start) / 1_000);
                     match result {
                         Ok(initialized_now) => {
                             let (context_count, pending_creation_count, browser_count) =
                                 crate::native_host::cef::warmup_diagnostic_counts();
                             crate::native_host::cef::cef_open_trace!(&format!(
-                                "CEF_RUNTIME_WARMUP_RETURN ok=true initialized_now={initialized_now} context_count={context_count} pending_creation_count={pending_creation_count} browser_count={browser_count}"
+                                "CEF_RUNTIME_WARMUP_RETURN ok=true initialized_now={initialized_now} context_count={context_count} pending_creation_count={pending_creation_count} browser_count={browser_count} wall_us={warmup_wall_us} thread_cpu_us={warmup_thread_cpu_us:?}"
                             ))
                         }
-                        Err(error) => crate::native_host::cef::cef_open_trace!(&format!(
-                            "CEF_RUNTIME_WARMUP_RETURN ok=false error={error:?}"
-                        )),
+                        Err(error) => {
+                            crate::native_host::cef::cef_open_trace!(&format!(
+                                "CEF_RUNTIME_WARMUP_RETURN ok=false error={error:?} wall_us={warmup_wall_us} thread_cpu_us={warmup_thread_cpu_us:?}"
+                            ))
+                        }
                     }
                 }
             }
