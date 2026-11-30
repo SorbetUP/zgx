@@ -4457,9 +4457,19 @@ impl PendingGpuContext {
         let handle = self
             .0
             .ok_or_else(|| GpuError("no thread to make the GPU context on".into()))?;
+        let ready_before_join = handle.is_finished();
+        let started = present_log::enabled().then(std::time::Instant::now);
         let prepared = handle
             .join()
             .map_err(|_| GpuError("making the GPU context panicked".into()))??;
+        if let Some(started) = started {
+            present_log::log(|| {
+                format!(
+                    "gpu context-join ready_before={ready_before_join} elapsed_us={}",
+                    started.elapsed().as_micros()
+                )
+            });
+        }
         Ok(GpuContext::finish(prepared))
     }
 }
@@ -11872,14 +11882,24 @@ impl GpuRenderer {
                 job.mask
                     .is_none_or(|id| self.images.get(&id).is_some_and(|image| image.2.is_some()))
             })
-            && self
-                .metal_frame
-                .get_or_init(|| self.make_metal_frame())
-                .as_ref()
-                .is_some_and(|frame| {
+            && {
+                let was_ready = self.metal_frame.get().is_some();
+                let started = present_log::enabled().then(std::time::Instant::now);
+                let frame = self.metal_frame.get_or_init(|| self.make_metal_frame());
+                if let Some(started) = started {
+                    present_log::log(|| {
+                        format!(
+                            "gpu metal-frame-ready elapsed_us={} created={}",
+                            started.elapsed().as_micros(),
+                            !was_ready
+                        )
+                    });
+                }
+                frame.as_ref().is_some_and(|frame| {
                     (batches.is_empty() || frame.blurs())
                         && (effect_jobs.is_empty() || frame.effects())
                 })
+            }
         {
             let catch_up = catch_up.map(|(_, instances)| instances);
             let effects = (&effect_jobs[..], effect_first);
@@ -16187,6 +16207,7 @@ impl GpuRenderer {
         copies: &[ScrollCopy],
         regions: &[(Rect, Scissor)],
     ) -> Option<(wgpu::BindGroup, Vec<ScrollCopy>)> {
+        let trace_started = present_log::enabled().then(std::time::Instant::now);
         let mut missing = self
             .layer_present
             .as_mut()
@@ -16217,14 +16238,36 @@ impl GpuRenderer {
         if kept.is_empty() && copies.is_empty() {
             return None;
         }
+        if let Some(started) = trace_started {
+            present_log::log(|| {
+                format!(
+                    "gpu catchup-geometry-plan-ready elapsed_us={} missing={} copies={}",
+                    started.elapsed().as_micros(),
+                    kept.len(),
+                    copies.len()
+                )
+            });
+        }
+        let pipeline_was_ready = self.copy_offset.is_some();
         let pipeline = self.copy_offset.get_or_insert_with(|| {
+            let shader_started = present_log::enabled().then(std::time::Instant::now);
             let shader = self
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("shifted copy"),
                     source: wgpu::ShaderSource::Wgsl(include_str!("copy_offset.wgsl").into()),
                 });
-            self.device
+            if let Some(started) = shader_started {
+                present_log::log(|| {
+                    format!(
+                        "gpu catchup-shader-created elapsed_us={}",
+                        started.elapsed().as_micros()
+                    )
+                });
+            }
+            let pipeline_started = present_log::enabled().then(std::time::Instant::now);
+            let pipeline = self
+                .device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("shifted copy"),
                     layout: None,
@@ -16250,10 +16293,30 @@ impl GpuRenderer {
                     }),
                     multiview_mask: None,
                     cache: None,
-                })
+                });
+            if let Some(started) = pipeline_started {
+                present_log::log(|| {
+                    format!(
+                        "gpu catchup-pipeline-created elapsed_us={}",
+                        started.elapsed().as_micros()
+                    )
+                });
+            }
+            pipeline
         });
+        if let Some(started) = trace_started {
+            present_log::log(|| {
+                format!(
+                    "gpu catchup-pipeline-ready elapsed_us={} created={}",
+                    started.elapsed().as_micros(),
+                    !pipeline_was_ready
+                )
+            });
+        }
         // Made once per surface: it is the source every other frame.
         let source = &self.layer_present.as_ref()?.buffers[shown].0;
+        let bind_was_ready = source.copy_source.get().is_some();
+        let bind_started = present_log::enabled().then(std::time::Instant::now);
         let bind = source
             .copy_source
             .get_or_init(|| {
@@ -16267,6 +16330,14 @@ impl GpuRenderer {
                 })
             })
             .clone();
+        if let Some(started) = bind_started {
+            present_log::log(|| {
+                format!(
+                    "gpu catchup-bind-ready elapsed_us={} cached={bind_was_ready}",
+                    started.elapsed().as_micros()
+                )
+            });
+        }
         let draws = kept
             .into_iter()
             .map(|rect| (rect, (0, 0)))

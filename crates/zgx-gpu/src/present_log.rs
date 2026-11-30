@@ -4,7 +4,9 @@
 //! frames; on Windows the performance counter, as DXGI and DWM stamp them;
 //! on Linux `CLOCK_MONOTONIC`, as Wayland's presentation feedback stamps
 //! them), to line a screen recording's frames up with what happened.
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+static TRACE_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -59,6 +61,39 @@ pub fn now_ns() -> u64 {
 /// Logs `what` when `ZGX_PRESENT_LOG` is set; costs one load otherwise.
 pub fn log(what: impl FnOnce() -> String) {
     if enabled() {
-        eprintln!("PRESENT {:.6} {}", now_ns() as f64 / 1e9, what());
+        let host_ns = now_ns();
+        let what = what();
+        eprintln!("PRESENT {:.6} {what}", host_ns as f64 / 1e9);
+        append_trace_record(&format!(
+            "[PRESENT pid={} tid={:?} host_ns={host_ns}] {what}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
     }
+}
+
+/// Append an opt-in native-presentation record to the same per-process file
+/// used by CEF open tracing. This lets a packaged GUI fixture correlate CEF,
+/// wgpu, and Core Animation handoffs when LaunchServices captures no stderr.
+pub fn append_trace_record(line: &str) {
+    let Some(base) = zgx::env::var_os("ZGX_CEF_OPEN_TRACE_FILE") else {
+        return;
+    };
+    let _guard = TRACE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let base = std::path::PathBuf::from(base);
+    let name = base
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cef-open".into());
+    let path = base.with_file_name(format!("{name}.{}.log", std::process::id()));
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, line.as_bytes())?;
+            std::io::Write::write_all(&mut file, b"\n")
+        });
 }

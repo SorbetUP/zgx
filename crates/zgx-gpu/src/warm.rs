@@ -30,7 +30,17 @@ impl<T: Send + 'static> Warming<T> {
     /// With `ZGX_PROFILE`, a mark as it is made (`profile::mark`).
     pub(crate) fn start(name: &'static str, make: impl FnOnce() -> T + Send + 'static) -> Self {
         let made = move || {
+            let started = crate::present_log::enabled().then(std::time::Instant::now);
+            crate::present_log::log(|| format!("gpu warm-start name={name}"));
             let made = make();
+            if let Some(started) = started {
+                crate::present_log::log(|| {
+                    format!(
+                        "gpu warm-ready name={name} elapsed_us={}",
+                        started.elapsed().as_micros()
+                    )
+                });
+            }
             zgx::profile::mark(&format!("warm {name} made"));
             made
         };
@@ -48,10 +58,21 @@ impl<T: Send + 'static> Warming<T> {
     /// `ZGX_PROFILE`, a frame that waits says so.
     pub(crate) fn take(&self) -> Option<T> {
         let (name, handle) = self.0.borrow_mut().take()?;
-        if !handle.is_finished() {
+        let ready_before_join = handle.is_finished();
+        let started = crate::present_log::enabled().then(std::time::Instant::now);
+        if !ready_before_join {
             zgx::profile::mark(&format!("waiting for warm {name}"));
         }
-        handle.join().ok()
+        let value = handle.join().ok();
+        if let Some(started) = started {
+            crate::present_log::log(|| {
+                format!(
+                    "gpu warm-join name={name} ready_before={ready_before_join} elapsed_us={}",
+                    started.elapsed().as_micros()
+                )
+            });
+        }
+        value
     }
 }
 

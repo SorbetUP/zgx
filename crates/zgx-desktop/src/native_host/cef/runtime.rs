@@ -125,15 +125,26 @@ pub(super) fn trace_open_impl(message: &str) {
         return;
     }
     let elapsed = OPEN_TRACE_EPOCH.get_or_init(Instant::now).elapsed();
+    // Use the same host clock as zgx_gpu::present_log so CEF callbacks and
+    // native/GPU presentation records can be merged without relying on
+    // millisecond-resolution wall-clock timestamps or per-process epochs.
+    let host_ns = zgx_gpu::present_log::now_ns();
     let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
-    eprintln!(
-        "[CEF_OPEN pid={} unix_ms={unix_ms} +{:.3}ms] {message}",
+    let line = format!(
+        "[CEF_OPEN pid={} tid={:?} host_ns={host_ns} unix_ms={unix_ms} +{:.3}ms] {message}",
         std::process::id(),
+        std::thread::current().id(),
         elapsed.as_secs_f64() * 1000.
     );
+    eprintln!("{line}");
+    // LaunchServices does not reliably expose a GUI app's stderr to the
+    // shell that started it. An opt-in per-process file lets an isolated
+    // packaged fixture retain the same trace. One file per PID avoids
+    // cross-process line interleaving when Chromium helpers emit callbacks.
+    zgx_gpu::present_log::append_trace_record(&line);
 }
 
 #[cfg(debug_assertions)]
