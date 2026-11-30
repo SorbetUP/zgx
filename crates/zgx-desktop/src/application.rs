@@ -8758,6 +8758,20 @@ impl WindowManager {
             Event::Timers => {}
             #[cfg(target_os = "macos")]
             Event::Frame(token, frame) => {
+                #[cfg(feature = "cef")]
+                {
+                    let now = std::time::Instant::now();
+                    let age_ns = now
+                        .checked_duration_since(frame.time)
+                        .map(|age| age.as_nanos() as i128)
+                        .unwrap_or_else(|| -(frame.time.duration_since(now).as_nanos() as i128));
+                    crate::native_host::cef::cef_open_trace!(&format!(
+                        "ZGX_DISPLAY_FRAME index={} age_ns={} interval_ns={}",
+                        frame.index,
+                        age_ns,
+                        frame.interval.as_nanos(),
+                    ));
+                }
                 if let Some(host) = self.hosts.get_mut(&token)
                     && !host.context.window.is_closed()
                 {
@@ -8773,6 +8787,11 @@ impl WindowManager {
                     } else {
                         // `about_to_wait` runs next in this same loop pass,
                         // stepping the woken animations and painting once.
+                        #[cfg(feature = "cef")]
+                        crate::native_host::cef::cef_open_trace!(&format!(
+                            "ZGX_DISPLAY_FRAME_DELIVER index={} paced=false",
+                            frame.index,
+                        ));
                         host.deliver_frame(frame);
                     }
                 }
