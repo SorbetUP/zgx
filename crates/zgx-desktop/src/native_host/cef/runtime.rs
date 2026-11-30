@@ -47,7 +47,11 @@ static OPEN_TRACE_MODE: OnceLock<String> = OnceLock::new();
 #[cfg(debug_assertions)]
 static CLOSE_RACE_DIAGNOSTIC_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(debug_assertions)]
-const PUMP_TRACE_CAPACITY: usize = 256;
+// Keep enough history to cover the cold browser-create interval through its
+// first main-frame LoadStart. A few hundred samples can be overwritten before
+// that milestone because CEF's external pump is frequently rescheduled while
+// Chromium starts; 2048 events still bounds diagnostic-only memory use.
+const PUMP_TRACE_CAPACITY: usize = 2_048;
 #[cfg(debug_assertions)]
 static PUMP_TRACE: OnceLock<Mutex<PumpTraceBuffer>> = OnceLock::new();
 #[cfg(debug_assertions)]
@@ -1791,13 +1795,19 @@ mod tests {
         assert_eq!(buffer.total, super::PUMP_TRACE_CAPACITY as u64 + 3);
         assert_eq!(buffer.dropped, 3);
         assert_eq!(buffer.events.front().map(|event| event.host_ns), Some(3));
-        assert_eq!(buffer.events.back().map(|event| event.host_ns), Some(258));
+        let last = (super::PUMP_TRACE_CAPACITY + 2) as u64;
+        assert_eq!(buffer.events.back().map(|event| event.host_ns), Some(last));
         let events = buffer.events.iter().copied().collect::<Vec<_>>();
         let formatted = super::format_pump_trace(&events, buffer.total, buffer.dropped);
-        assert!(
-            formatted.starts_with("CEF_PUMP_DIAGNOSTIC count=259 retained=256 dropped=3 events=")
-        );
-        assert!(formatted.contains("Work { elapsed_us: 258, thread_cpu_us: Some(129) }"));
+        assert!(formatted.starts_with(&format!(
+            "CEF_PUMP_DIAGNOSTIC count={} retained={} dropped=3 events=",
+            super::PUMP_TRACE_CAPACITY + 3,
+            super::PUMP_TRACE_CAPACITY
+        )));
+        assert!(formatted.contains(&format!(
+            "Work {{ elapsed_us: {last}, thread_cpu_us: Some({}) }}",
+            last / 2
+        )));
         assert!(!super::is_loop_stall(999));
         assert!(super::is_loop_stall(1_000));
         let stall = super::PumpTraceEvent {
