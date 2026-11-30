@@ -23,6 +23,7 @@ struct BrowserTracker {
     // accepted creations in this set until CEF confirms creation or failure:
     // shutdown must not race a late `on_after_created` callback.
     pending_creations: HashMap<u64, bool>,
+    pending_since: HashMap<u64, std::time::Instant>,
     open_ids: HashSet<i32>,
 }
 
@@ -1361,6 +1362,13 @@ pub(super) fn browser_creation_started() -> u64 {
         tracker.pending_creations.insert(id, false).is_none(),
         "CEF browser creation ID was reused"
     );
+    assert!(
+        tracker
+            .pending_since
+            .insert(id, std::time::Instant::now())
+            .is_none(),
+        "CEF browser creation timestamp was reused"
+    );
     super::cef_trace!(&format!("CREATE_START id={id}"));
     super::cef_open_trace!(&format!("CREATE_START id={id}"));
     id
@@ -1392,6 +1400,7 @@ pub(super) fn browser_creation_failed(creation_id: u64) -> bool {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     let removed = tracker.pending_creations.remove(&creation_id).is_some();
+    tracker.pending_since.remove(&creation_id);
     super::cef_trace!(&format!(
         "CREATE_REJECTED id={creation_id} tracked={removed}"
     ));
@@ -1425,6 +1434,7 @@ pub(super) fn browser_created(creation_id: u64, identifier: i32) -> bool {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     let creation_was_pending = tracker.pending_creations.remove(&creation_id) == Some(false);
+    tracker.pending_since.remove(&creation_id);
     super::cef_trace!(&format!(
         "ON_AFTER_CREATED id={creation_id} browser={identifier} active={creation_was_pending}"
     ));
@@ -1755,12 +1765,22 @@ pub(super) fn has_browsers() -> bool {
     !tracker.pending_creations.is_empty() || !tracker.open_ids.is_empty()
 }
 
-pub(super) fn has_pending_creation() -> bool {
-    !browsers()
+pub(super) fn has_recent_pending_creation(max_age: std::time::Duration) -> bool {
+    let now = std::time::Instant::now();
+    browsers()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .pending_creations
-        .is_empty()
+        .pending_since
+        .values()
+        .any(|started| pending_creation_is_recent(*started, now, max_age))
+}
+
+fn pending_creation_is_recent(
+    started: std::time::Instant,
+    now: std::time::Instant,
+    max_age: std::time::Duration,
+) -> bool {
+    now.saturating_duration_since(started) <= max_age
 }
 
 #[cfg(debug_assertions)]
@@ -1816,6 +1836,23 @@ mod tests {
         record_visited_origin, registrable_domain, schedule_while_running, site_origins,
     };
     use std::{cell::RefCell, collections::HashMap, fs, path::Path, rc::Rc, time::SystemTime};
+
+    #[test]
+    fn pending_creation_fast_pump_window_expires() {
+        let started = std::time::Instant::now();
+        let age = std::time::Duration::from_millis(250);
+        assert!(super::pending_creation_is_recent(started, started, age));
+        assert!(super::pending_creation_is_recent(
+            started,
+            started + std::time::Duration::from_millis(250),
+            age
+        ));
+        assert!(!super::pending_creation_is_recent(
+            started,
+            started + std::time::Duration::from_millis(251),
+            age
+        ));
+    }
 
     #[test]
     fn milestone_trace_suppresses_hot_pump_noise_but_keeps_scheduling_outliers() {
