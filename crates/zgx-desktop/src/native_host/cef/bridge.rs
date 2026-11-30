@@ -18,7 +18,13 @@ pub(super) fn bridge_trace(message: &str) {
         return;
     };
     use std::io::Write;
-    let line = format!("BRIDGE pid={} {message}\n", std::process::id());
+    // Use the same host monotonic clock as CEF open/presentation traces so
+    // renderer-process startup can be correlated with browser-process events.
+    let host_ns = zgx_gpu::present_log::now_ns();
+    let line = format!(
+        "BRIDGE host_ns={host_ns} pid={} {message}\n",
+        std::process::id()
+    );
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -433,7 +439,10 @@ mod tests {
             resolve_frame_origin(Some(&("https://app.example".to_owned(), 1, 2))),
             "https://app.example"
         );
-        assert_eq!(resolve_frame_origin(Some(&("null".to_owned(), 1, 2))), "null");
+        assert_eq!(
+            resolve_frame_origin(Some(&("null".to_owned(), 1, 2))),
+            "null"
+        );
         // missing entry or a non-origin string fails safe to opaque "null":
         // a page can never make the bridge claim an origin it did not get
         // from the browser at context creation
