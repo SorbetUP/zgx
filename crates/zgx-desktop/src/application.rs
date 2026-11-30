@@ -9299,11 +9299,25 @@ impl ApplicationHandler<Event> for WindowManager {
         self.contain(event_loop, None, |this| this.suspended_turn());
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        #[cfg(all(feature = "cef", debug_assertions))]
+        let turn_started =
+            crate::native_host::cef::diagnostic_pump_trace_enabled().then(std::time::Instant::now);
+        #[cfg(all(feature = "cef", debug_assertions))]
+        let turn_cpu_started_ns =
+            turn_started.and_then(|_| crate::native_host::cef::event_loop_thread_cpu_time_ns());
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.flush_move(event_loop);
         self.contain(event_loop, None, |this| {
             this.user_event_turn(event_loop, event)
         });
+        #[cfg(all(feature = "cef", debug_assertions))]
+        if let Some(started) = turn_started {
+            crate::native_host::cef::record_event_loop_turn(
+                "user_event",
+                started.elapsed().as_micros(),
+                turn_cpu_started_ns,
+            );
+        }
     }
     /// The mouse's raw motion, while a window holds a locked pointer (the
     /// only time zgx listens for it): summed for that window until its
@@ -9325,6 +9339,12 @@ impl ApplicationHandler<Event> for WindowManager {
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(all(feature = "cef", debug_assertions))]
+        let turn_started =
+            crate::native_host::cef::diagnostic_pump_trace_enabled().then(std::time::Instant::now);
+        #[cfg(all(feature = "cef", debug_assertions))]
+        let turn_cpu_started_ns =
+            turn_started.and_then(|_| crate::native_host::cef::event_loop_thread_cpu_time_ns());
         // A menu item chosen before this event (its shortcut, a key AppKit
         // hands the menu first) acts before it: the event the item's handler
         // posts can come after input queued behind its key (a key typed just
@@ -9359,6 +9379,14 @@ impl ApplicationHandler<Event> for WindowManager {
                 if let Some(other) = self.pending_move.moved(id, event) {
                     self.held_move_now(event_loop, other);
                 }
+                #[cfg(all(feature = "cef", debug_assertions))]
+                if let Some(started) = turn_started {
+                    crate::native_host::cef::record_event_loop_turn(
+                        "window_event_cursor_coalesce",
+                        started.elapsed().as_micros(),
+                        turn_cpu_started_ns,
+                    );
+                }
                 return;
             }
             self.flush_move(event_loop);
@@ -9370,8 +9398,22 @@ impl ApplicationHandler<Event> for WindowManager {
         if MENU_FALLBACKS.with(|queued| !queued.borrow().is_empty()) {
             self.menu_fallbacks();
         }
+        #[cfg(all(feature = "cef", debug_assertions))]
+        if let Some(started) = turn_started {
+            crate::native_host::cef::record_event_loop_turn(
+                "window_event",
+                started.elapsed().as_micros(),
+                turn_cpu_started_ns,
+            );
+        }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(feature = "cef", debug_assertions))]
+        let turn_started =
+            crate::native_host::cef::diagnostic_pump_trace_enabled().then(std::time::Instant::now);
+        #[cfg(all(feature = "cef", debug_assertions))]
+        let turn_cpu_started_ns =
+            turn_started.and_then(|_| crate::native_host::cef::event_loop_thread_cpu_time_ns());
         #[cfg(all(feature = "cef", debug_assertions))]
         if !CEF_WAIT_TRACE.swap(true, Ordering::AcqRel) {
             crate::native_host::cef::cef_trace!("EVENT_LOOP_ABOUT_TO_WAIT");
@@ -9379,6 +9421,14 @@ impl ApplicationHandler<Event> for WindowManager {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.flush_move(event_loop);
         self.contain(event_loop, None, |this| this.about_to_wait_turn(event_loop));
+        #[cfg(all(feature = "cef", debug_assertions))]
+        if let Some(started) = turn_started {
+            crate::native_host::cef::record_event_loop_turn(
+                "about_to_wait",
+                started.elapsed().as_micros(),
+                turn_cpu_started_ns,
+            );
+        }
     }
     /// The windows still open (`Application::quit`, a failure) close while
     /// the event loop is still there, not after `run_app` returns. On Linux

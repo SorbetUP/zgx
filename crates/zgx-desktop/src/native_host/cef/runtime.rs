@@ -73,6 +73,12 @@ pub(super) enum PumpTraceKind {
     },
     Work {
         elapsed_us: u128,
+        thread_cpu_us: Option<u128>,
+    },
+    LoopStall {
+        callback: &'static str,
+        elapsed_us: u128,
+        thread_cpu_us: Option<u128>,
     },
 }
 
@@ -277,7 +283,9 @@ fn open_trace_mode() -> &'static str {
 
 #[cfg(debug_assertions)]
 pub(super) fn diagnostic_pump_trace_enabled() -> bool {
-    trace_open_enabled() && open_trace_mode() == "diagnostic"
+    trace_open_enabled()
+        && open_trace_mode() == "diagnostic"
+        && !PUMP_TRACE_DUMPED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[cfg(debug_assertions)]
@@ -294,6 +302,42 @@ pub(super) fn record_pump_trace(kind: PumpTraceKind) {
     trace.push(PumpTraceEvent {
         host_ns: zgx_gpu::present_log::now_ns(),
         kind,
+    });
+}
+
+#[cfg(debug_assertions)]
+fn is_loop_stall(elapsed_us: u128) -> bool {
+    elapsed_us >= 1_000
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn event_loop_thread_cpu_time_ns() -> Option<u128> {
+    #[cfg(target_os = "macos")]
+    {
+        thread_cpu_time_ns()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn record_event_loop_turn(
+    callback: &'static str,
+    elapsed_us: u128,
+    cpu_started_ns: Option<u128>,
+) {
+    if !is_loop_stall(elapsed_us) {
+        return;
+    }
+    let thread_cpu_us = cpu_started_ns
+        .zip(event_loop_thread_cpu_time_ns())
+        .map(|(start, end)| end.saturating_sub(start) / 1_000);
+    record_pump_trace(PumpTraceKind::LoopStall {
+        callback,
+        elapsed_us,
+        thread_cpu_us,
     });
 }
 
@@ -1062,6 +1106,10 @@ fn profile_component(profile: &str) -> Result<String, String> {
 pub(super) fn pump() {
     let pump_started = std::time::Instant::now();
     #[cfg(debug_assertions)]
+    let cpu_started_ns = diagnostic_pump_trace_enabled()
+        .then(event_loop_thread_cpu_time_ns)
+        .flatten();
+    #[cfg(debug_assertions)]
     let pump_number = PUMP_CALLS.with(|count| {
         let next = count.get().saturating_add(1);
         count.set(next);
@@ -1140,7 +1188,14 @@ pub(super) fn pump() {
     }
     let elapsed_us = pump_started.elapsed().as_micros();
     #[cfg(debug_assertions)]
-    record_pump_trace(PumpTraceKind::Work { elapsed_us });
+    let thread_cpu_us = cpu_started_ns
+        .zip(event_loop_thread_cpu_time_ns())
+        .map(|(start, end)| end.saturating_sub(start) / 1_000);
+    #[cfg(debug_assertions)]
+    record_pump_trace(PumpTraceKind::Work {
+        elapsed_us,
+        thread_cpu_us,
+    });
     PUMPING.with(|pumping| pumping.set(false));
     if PUMP_DEFERRED.with(take_deferred_pump) {
         super::cef_trace!("PUMP deferred request scheduled after return");
@@ -1727,6 +1782,7 @@ mod tests {
                 host_ns,
                 kind: super::PumpTraceKind::Work {
                     elapsed_us: host_ns as u128,
+                    thread_cpu_us: Some(host_ns as u128 / 2),
                 },
             });
         }
@@ -1741,7 +1797,20 @@ mod tests {
         assert!(
             formatted.starts_with("CEF_PUMP_DIAGNOSTIC count=259 retained=256 dropped=3 events=")
         );
-        assert!(formatted.contains("Work { elapsed_us: 258 }"));
+        assert!(formatted.contains("Work { elapsed_us: 258, thread_cpu_us: Some(129) }"));
+        assert!(!super::is_loop_stall(999));
+        assert!(super::is_loop_stall(1_000));
+        let stall = super::PumpTraceEvent {
+            host_ns: 259,
+            kind: super::PumpTraceKind::LoopStall {
+                callback: "about_to_wait",
+                elapsed_us: 4_200,
+                thread_cpu_us: Some(3_100),
+            },
+        };
+        assert!(super::format_pump_trace(&[stall], 1, 0).contains(
+            "LoopStall { callback: \"about_to_wait\", elapsed_us: 4200, thread_cpu_us: Some(3100) }"
+        ));
         assert!(!formatted.contains("https://"));
     }
 

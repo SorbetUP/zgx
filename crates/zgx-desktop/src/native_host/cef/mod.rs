@@ -145,6 +145,25 @@ pub(crate) fn trace_pump_dispatch(sequence: u64, action: &'static str, deadline_
     });
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn event_loop_thread_cpu_time_ns() -> Option<u128> {
+    runtime::event_loop_thread_cpu_time_ns()
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn diagnostic_pump_trace_enabled() -> bool {
+    runtime::diagnostic_pump_trace_enabled()
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn record_event_loop_turn(
+    callback: &'static str,
+    elapsed_us: u128,
+    cpu_started_ns: Option<u128>,
+) {
+    runtime::record_event_loop_turn(callback, elapsed_us, cpu_started_ns);
+}
+
 pub(crate) fn page_views(
     dialogs: crate::FileDialogs,
     tasks: crate::TaskSpawner,
