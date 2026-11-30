@@ -233,3 +233,6 @@ pub(crate) fn trace_close_race(message: &str) {
 pub(crate) fn has_browsers() -> bool {
     runtime::has_browsers()
 }
+pub(crate) fn has_pending_creation() -> bool {
+    runtime::has_pending_creation()
+}

@@ -8556,7 +8556,15 @@ impl WindowManager {
         // CEF's callback is opportunistic; it may not request another call.
         // Set a bounded fallback before pumping so any callback made during
         // the iteration can replace it without being overwritten afterward.
-        crate::native_host::cef::schedule_work(33);
+        let pending_creation = crate::native_host::cef::has_pending_creation();
+        #[cfg(debug_assertions)]
+        let diagnostic_override_ms = std::env::var("ZGX_CEF_PENDING_PUMP_FALLBACK_MS")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok());
+        #[cfg(not(debug_assertions))]
+        let diagnostic_override_ms = None;
+        let fallback_ms = cef_creation_fallback_delay_ms(pending_creation, diagnostic_override_ms);
+        crate::native_host::cef::schedule_work(fallback_ms);
         crate::native_host::cef::close_deferred_browsers();
         crate::native_host::cef::pump();
         crate::native_host::cef::cef_trace!("CEF_PUMP_RETURN");
@@ -9385,6 +9393,16 @@ const CEF_MAX_PUMP_INTERVAL_MS: i64 = 33;
 #[cfg(feature = "cef")]
 fn cef_pump_delay(delay_ms: i64) -> std::time::Duration {
     std::time::Duration::from_millis(delay_ms.clamp(0, CEF_MAX_PUMP_INTERVAL_MS) as u64)
+}
+
+#[cfg(feature = "cef")]
+fn cef_creation_fallback_delay_ms(pending_creation: bool, diagnostic_override_ms: Option<i64>) -> i64 {
+    if !pending_creation {
+        return CEF_MAX_PUMP_INTERVAL_MS;
+    }
+    diagnostic_override_ms
+        .unwrap_or(CEF_MAX_PUMP_INTERVAL_MS)
+        .clamp(1, CEF_MAX_PUMP_INTERVAL_MS)
 }
 
 #[cfg(feature = "cef")]
@@ -10372,6 +10390,17 @@ fn standard_webview_edit_key(item: crate::app_menu::StandardItem) -> Option<&'st
 #[cfg(test)]
 mod tests {
     use zgx::scene::Rect;
+
+    #[cfg(feature = "cef")]
+    #[test]
+    fn fast_cef_fallback_is_limited_to_pending_browser_creation() {
+        use super::{CEF_MAX_PUMP_INTERVAL_MS, cef_creation_fallback_delay_ms};
+
+        assert_eq!(cef_creation_fallback_delay_ms(false, Some(8)), CEF_MAX_PUMP_INTERVAL_MS);
+        assert_eq!(cef_creation_fallback_delay_ms(true, Some(8)), 8);
+        assert_eq!(cef_creation_fallback_delay_ms(true, Some(0)), 1);
+        assert_eq!(cef_creation_fallback_delay_ms(true, Some(100)), CEF_MAX_PUMP_INTERVAL_MS);
+    }
 
     #[test]
     fn standard_webview_edit_shortcuts_include_select_all() {

@@ -1755,6 +1755,14 @@ pub(super) fn has_browsers() -> bool {
     !tracker.pending_creations.is_empty() || !tracker.open_ids.is_empty()
 }
 
+pub(super) fn has_pending_creation() -> bool {
+    !browsers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .pending_creations
+        .is_empty()
+}
+
 #[cfg(debug_assertions)]
 pub(super) fn diagnostic_counts() -> (usize, usize, usize) {
     let contexts = RUNTIME.with(|runtime| {
