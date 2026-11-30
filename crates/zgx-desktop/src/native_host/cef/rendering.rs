@@ -346,6 +346,7 @@ impl Viewport for Painter {
                     self.visible_epoch.get(),
                 ));
                 super::clear_first_frame_trace_pending();
+                super::clear_first_frame_pump_trace();
             }
         }
         let size = (frame.size.0.max(1), frame.size.1.max(1));

@@ -1079,6 +1079,7 @@ pub(super) fn backend(
     let url: CefString = initial_url.as_deref().unwrap_or("about:blank").into();
     let mut context = context;
     let mut extra_info = super::bridge::extra_info(web.options());
+    super::arm_first_frame_pump_trace();
     super::cef_open_trace!(&format!(
         "CREATE_BROWSER_CALL_BEGIN id={creation_id} initial_url={}",
         initial_url.is_some()

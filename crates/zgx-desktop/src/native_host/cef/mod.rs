@@ -10,6 +10,9 @@ use zgx::web_view::PageViews;
 #[cfg(debug_assertions)]
 static FIRST_FRAME_TRACE_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(debug_assertions)]
+static FIRST_FRAME_PUMP_TRACE_REMAINING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(debug_assertions)]
 pub(crate) fn first_frame_trace_pending() -> bool {
@@ -39,6 +42,45 @@ pub(crate) fn clear_first_frame_trace_pending() {
 
 #[cfg(not(debug_assertions))]
 pub(crate) fn clear_first_frame_trace_pending() {}
+
+/// Arm a bounded message-pump trace for the first browser being opened.
+/// Logging every external-pump tick is noisy and perturbs scheduling; 128
+/// iterations are enough to span normal local first-frame latency and cap the
+/// diagnostic overhead for failures.
+#[cfg(debug_assertions)]
+pub(crate) fn arm_first_frame_pump_trace() {
+    FIRST_FRAME_PUMP_TRACE_REMAINING.store(
+        if trace_open_enabled() { 128 } else { 0 },
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn arm_first_frame_pump_trace() {}
+
+#[cfg(debug_assertions)]
+pub(crate) fn take_first_frame_pump_trace_slot() -> bool {
+    FIRST_FRAME_PUMP_TRACE_REMAINING
+        .fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |remaining| remaining.checked_sub(1),
+        )
+        .is_ok()
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn take_first_frame_pump_trace_slot() -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn clear_first_frame_pump_trace() {
+    FIRST_FRAME_PUMP_TRACE_REMAINING.store(0, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn clear_first_frame_pump_trace() {}
 
 #[cfg(debug_assertions)]
 macro_rules! cef_trace {

@@ -283,6 +283,12 @@ pub(super) fn dump_pump_trace_at_first_load_start() {
 }
 
 fn open_trace_message_enabled(mode: &str, message: &str) -> bool {
+    // Pump begin/end records are emitted only from a bounded per-browser trace
+    // window (see `take_first_frame_pump_trace_slot`). Keep their paired
+    // identity and duration even in low-volume milestone mode.
+    if message.starts_with("PUMP_WORK_BEGIN id=") || message.starts_with("PUMP_WORK_END id=") {
+        return true;
+    }
     if mode == "diagnostic" {
         // These events are captured as fixed-size records in memory and
         // emitted once at first main-frame LoadStart.
@@ -1003,6 +1009,7 @@ pub(super) fn pump() {
         count.set(next);
         next
     });
+    let trace_first_frame_pump = super::take_first_frame_pump_trace_slot();
     #[cfg(debug_assertions)]
     if pump_number <= 32 {
         super::cef_trace!(&format!("PUMP begin n={pump_number}"));
@@ -1018,9 +1025,11 @@ pub(super) fn pump() {
     }
     RUNTIME.with(|runtime| {
         let initialized = runtime.borrow().is_some();
-        super::cef_open_trace!(&format!(
-            "PUMP_WORK_BEGIN id={pump_number} runtime_initialized={initialized}"
-        ));
+        if trace_first_frame_pump {
+            super::cef_open_trace!(&format!(
+                "PUMP_WORK_BEGIN id={pump_number} runtime_initialized={initialized}"
+            ));
+        }
         if initialized {
             #[cfg(debug_assertions)]
             ACTIVE_PUMP_ID.with(|active| active.set(pump_number));
@@ -1032,9 +1041,11 @@ pub(super) fn pump() {
     let elapsed_us = pump_started.elapsed().as_micros();
     #[cfg(debug_assertions)]
     record_pump_trace(PumpTraceKind::Work { elapsed_us });
-    super::cef_open_trace!(&format!(
-        "PUMP_WORK_END id={pump_number} elapsed_us={elapsed_us}"
-    ));
+    if trace_first_frame_pump {
+        super::cef_open_trace!(&format!(
+            "PUMP_WORK_END id={pump_number} elapsed_us={elapsed_us}"
+        ));
+    }
     PUMPING.with(|pumping| pumping.set(false));
     if PUMP_DEFERRED.with(take_deferred_pump) {
         super::cef_trace!("PUMP deferred request scheduled after return");
