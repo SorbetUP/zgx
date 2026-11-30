@@ -1102,11 +1102,16 @@ pub(super) fn begin_shutdown() {
     };
     #[cfg(debug_assertions)]
     super::cef_trace!(&format!("SHUTDOWN_BEGIN pending={pending} open={browsers}"));
+    super::cef_open_trace!(&format!("CEF_SHUTDOWN_BEGIN pending={pending} open={browsers}"));
     for browser in open {
         if let Some(host) = browser.host() {
             #[cfg(debug_assertions)]
             super::cef_trace!(&format!(
                 "SHUTDOWN_CLOSE_REQUEST browser={}",
+                browser.identifier()
+            ));
+            super::cef_open_trace!(&format!(
+                "CEF_SHUTDOWN_CLOSE_REQUEST browser={}",
                 browser.identifier()
             ));
             host.close_browser(1);
@@ -1124,6 +1129,7 @@ pub(super) fn browser_closed(identifier: i32) {
         removed,
         "CEF closed an unknown or already-closed browser ID"
     );
+    super::cef_open_trace!(&format!("CEF_ON_BEFORE_CLOSE browser={identifier}"));
     super::cef_trace!(&format!("ON_BEFORE_CLOSE browser={identifier}"));
     RUNTIME.with(|runtime| {
         if let Some(runtime) = runtime.borrow_mut().as_mut() {
@@ -1315,9 +1321,11 @@ pub(super) fn ensure_accepting_browsers() -> Result<(), String> {
 
 pub(super) fn shutdown() -> Result<(), String> {
     if has_browsers() {
+        super::cef_open_trace!("CEF_SHUTDOWN_BLOCKED browser_or_creation_pending");
         super::cef_trace!("SHUTDOWN_BLOCKED browser_or_creation_pending");
         return Err("CEF shutdown requested while browser creation or closure is pending".into());
     }
+    super::cef_open_trace!("CEF_SHUTDOWN_CALL_BEGIN");
     super::cef_trace!("CEF_SHUTDOWN");
     SHUTDOWN_COMPLETE.store(true, std::sync::atomic::Ordering::Release);
     SCHEDULER.with(|scheduler| {
@@ -1328,6 +1336,7 @@ pub(super) fn shutdown() -> Result<(), String> {
             cef::shutdown();
         }
     });
+    super::cef_open_trace!("CEF_SHUTDOWN_COMPLETE");
     Ok(())
 }
 

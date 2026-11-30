@@ -725,6 +725,10 @@ wrap_load_handler! {
                 });
                 return;
             }
+            super::cef_open_trace!(&format!(
+                "MAIN_LOAD_ERROR code={code:?} text={}",
+                text.map(ToString::to_string).unwrap_or_default()
+            ));
             let error = format!("{code:?}: {}", text.map(ToString::to_string).unwrap_or_default());
             let web = self.web.clone();
             zgx::native_view::post(move || {
@@ -1476,6 +1480,9 @@ wrap_request_handler! {
         ) {
             let browser_id = browser.as_ref().map(|browser| browser.identifier()).unwrap_or(-1);
             let detail = error_string.map(ToString::to_string).unwrap_or_default();
+            super::cef_open_trace!(&format!(
+                "RENDER_PROCESS_TERMINATED browser={browser_id} status={status:?} code={error_code} detail={detail}"
+            ));
             super::cef_trace!(&format!(
                 "RENDER_PROCESS_TERMINATED browser={browser_id} status={status:?} code={error_code} {detail}"
             ));
