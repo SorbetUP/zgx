@@ -1717,6 +1717,24 @@ pub(super) struct CEFClient { render: RenderHandler, life: LifeSpanHandler, load
             }
             let (Some(frame), Some(message)) = (frame, message) else { return 0 };
             let message_name = CefString::from(&message.name()).to_string();
+            if message_name == super::bridge::diagnostic_message_name() {
+                let Some(arguments) = message.argument_list() else { return 1 };
+                if arguments.size() != 1 {
+                    return 1;
+                }
+                let event = CefString::from(&arguments.string(0)).to_string();
+                if event.len() <= 128
+                    && event.is_ascii()
+                    && (event.starts_with("renderer-browser-created browser=")
+                        || event.starts_with("renderer-context-created browser="))
+                {
+                    super::cef_open_trace!(&format!(
+                        "RENDERER_LIFECYCLE source=renderer main_frame={} event={event}",
+                        frame.is_main()
+                    ));
+                }
+                return 1;
+            }
             let url_len = CefString::from(&frame.url()).to_string().len();
             super::bridge::bridge_trace(&format!(
                 "browser-process-message name={message_name} main_frame={} url_len={url_len}",

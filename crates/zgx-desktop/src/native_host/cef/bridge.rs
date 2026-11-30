@@ -8,10 +8,46 @@ use cef::*;
 const ENABLED_KEY: &str = "zgx_webview_messages";
 const SCRIPTS_KEY: &str = "zgx_user_scripts";
 const MESSAGE_NAME: &str = "zgx-webview-message";
+const DIAGNOSTIC_MESSAGE_NAME: &str = "zgx-renderer-lifecycle-diagnostic";
 
-/// Debug-only bridge diagnostics. `ZGX_CEF_BRIDGE_TRACE=/path` appends bounded
-/// lifecycle lines (ids, booleans, error codes — never page content or URLs)
-/// from both browser and renderer processes. Compiled out in release.
+/// Send only renderer lifecycle metadata to the browser process for opt-in
+/// diagnostics. A sandboxed renderer must not write trace files itself.
+fn renderer_lifecycle_trace(browser: &mut Browser, event: &str, main_frame: bool) {
+    #[cfg(debug_assertions)]
+    {
+        if std::env::var_os("ZGX_CEF_BRIDGE_TRACE").is_none() {
+            return;
+        }
+        let name: CefString = DIAGNOSTIC_MESSAGE_NAME.into();
+        let Some(mut message) = process_message_create(Some(&name)) else {
+            return;
+        };
+        let Some(arguments) = message.argument_list() else {
+            return;
+        };
+        if arguments.set_size(1) == 0 {
+            return;
+        }
+        let value: CefString = format!(
+            "{event} browser={} main_frame={main_frame}",
+            browser.identifier()
+        )
+        .as_str()
+        .into();
+        if arguments.set_string(0, Some(&value)) != 0 {
+            if let Some(frame) = browser.main_frame() {
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            }
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (browser, event, main_frame);
+}
+
+/// Debug-only bridge diagnostics. Browser-process bridge lines are appended
+/// to `ZGX_CEF_BRIDGE_TRACE`; renderer lifecycle metadata is forwarded over a
+/// private CEF process message because the renderer sandbox cannot write there.
+/// Neither path records page content or URLs. Compiled out in release.
 #[cfg(debug_assertions)]
 pub(super) fn bridge_trace(message: &str) {
     let Some(path) = std::env::var_os("ZGX_CEF_BRIDGE_TRACE") else {
@@ -180,6 +216,7 @@ wrap_render_process_handler! {
                 browser.identifier(),
                 config.messages
             ));
+            renderer_lifecycle_trace(browser, "renderer-browser-created", true);
             let scripts_key: CefString = SCRIPTS_KEY.into();
             if let Some(scripts) = extra_info.list(Some(&scripts_key)) {
                 for index in 0..scripts.size() {
@@ -226,6 +263,7 @@ wrap_render_process_handler! {
             let browser_id = browser.identifier();
             let frame_id = CefString::from(&frame.identifier()).to_string();
             let main_frame = frame.is_main() != 0;
+            renderer_lifecycle_trace(browser, "renderer-context-created", main_frame);
             // SECURITY: capture the security origin of this frame's document
             // exactly once, here. on_context_created runs before any page
             // script in this context, so `globalThis.origin` is still the
@@ -428,9 +466,24 @@ pub(super) fn message_name() -> &'static str {
     MESSAGE_NAME
 }
 
+pub(super) fn diagnostic_message_name() -> &'static str {
+    DIAGNOSTIC_MESSAGE_NAME
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decode_script, encode_script, resolve_frame_origin};
+    use super::{
+        decode_script, diagnostic_message_name, encode_script, message_name, resolve_frame_origin,
+    };
+
+    #[test]
+    fn renderer_diagnostic_channel_is_distinct_from_page_bridge() {
+        assert_ne!(message_name(), diagnostic_message_name());
+        assert_eq!(
+            diagnostic_message_name(),
+            "zgx-renderer-lifecycle-diagnostic"
+        );
+    }
 
     #[test]
     fn message_origin_comes_only_from_context_creation() {
