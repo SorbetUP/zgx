@@ -203,6 +203,20 @@ pub use native_host::cef::permissions::{
     PendingPromptInfo, auto_decision, clear_auto_permissions, decide_pending, list_pending,
     set_auto_permission,
 };
+
+/// Prepare the CEF runtime and one persistent profile's browser context and
+/// stores WITHOUT creating any browser or loading any page, so the first page
+/// opened does not pay CEF init + context creation on its critical path
+/// (measured 60-95 ms on a cold start). Must be called on the UI thread.
+/// Idempotent: warming an already-warm profile is a cheap cache hit.
+#[cfg(feature = "cef")]
+pub fn warmup_cef_profile(profile: zgx::web_view::WebProfile) -> Result<(), String> {
+    native_host::cef::warmup_profile(&profile).map(|_| ())
+}
+#[cfg(not(feature = "cef"))]
+pub fn warmup_cef_profile(_profile: zgx::web_view::WebProfile) -> Result<(), String> {
+    Err("this build has no CEF backend".into())
+}
 #[cfg(target_os = "macos")]
 pub use native_host::{BackdropReport, NativeDiagnostics, NativeViewReport};
 pub use zgx::web_view::{WebProfile, WebView, WebViewEvent, WebViewOptions, WebViewState};

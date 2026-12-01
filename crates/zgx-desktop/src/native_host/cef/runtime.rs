@@ -1263,6 +1263,38 @@ pub(super) fn ensure_accepting_browsers() -> Result<(), String> {
     }
 }
 
+/// The persistent cache key used for a web profile in every CEF store, if the
+/// profile is persistent (ephemeral profiles have none).
+pub(super) fn persistent_profile_key(profile: &zgx::web_view::WebProfile) -> Option<String> {
+    use zgx::web_view::WebProfile;
+    match profile {
+        WebProfile::Default => Some("default".to_owned()),
+        WebProfile::Named(id) => Some(format!("named:{id}")),
+        WebProfile::Ephemeral => None,
+    }
+}
+
+/// Prepare CEF and one persistent profile's context and stores WITHOUT
+/// creating any browser or loading any page. Called once the app's UI is
+/// ready, so the first click does not pay runtime init + context creation on
+/// its critical path (measured 60-95 ms). Must run on the UI thread, like
+/// `initialize`. Returns Ok(true) when this call performed the CEF
+/// initialization itself (false when the runtime was already up).
+pub(super) fn warmup_profile(profile: &zgx::web_view::WebProfile) -> Result<bool, String> {
+    let key = persistent_profile_key(profile).ok_or("CEF warmup needs a persistent profile")?;
+    // Validate the key before starting CEF: a bad profile name must never
+    // launch the runtime.
+    profile_component(&key)?;
+    let already_initialized = RUNTIME.with(|runtime| runtime.borrow().is_some());
+    initialize()?;
+    ensure_accepting_browsers()?;
+    request_context(&key, true)?;
+    permission_store(&key, true)?;
+    origin_store(&key, true)?;
+    super::cef_open_trace!("WARMUP_PROFILE_DONE");
+    Ok(!already_initialized)
+}
+
 pub(super) fn shutdown() -> Result<(), String> {
     if has_browsers() {
         super::cef_trace!("SHUTDOWN_BLOCKED browser_or_creation_pending");
@@ -1283,6 +1315,20 @@ pub(super) fn shutdown() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn persistent_profile_keys_map_like_browser_creation() {
+        use zgx::web_view::WebProfile;
+        assert_eq!(
+            super::persistent_profile_key(&WebProfile::Default),
+            Some("default".to_owned())
+        );
+        assert_eq!(
+            super::persistent_profile_key(&WebProfile::Named("polyscale-browser-v2-default".into())),
+            Some("named:polyscale-browser-v2-default".to_owned())
+        );
+        assert_eq!(super::persistent_profile_key(&WebProfile::Ephemeral), None);
+    }
+
     use super::{
         OriginStoreHandle, VisitedOriginStore, browser_closed, browser_created,
         browser_creation_cancelled, browser_creation_failed, browser_creation_started,

@@ -58,6 +58,12 @@ pub(crate) fn page_views(
     })
 }
 
+/// Prepare the CEF runtime and one persistent profile's context/stores without
+/// creating any browser (see `runtime::warmup_profile`). UI thread only.
+pub(crate) fn warmup_profile(profile: &zgx::web_view::WebProfile) -> Result<bool, String> {
+    runtime::warmup_profile(profile)
+}
+
 pub(crate) fn pump() {
     runtime::pump();
 }
