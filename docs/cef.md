@@ -1,7 +1,7 @@
 # CEF backend
 
 This Chromium backend is an optional ZGX desktop feature (`cef`). It
-uses CEF 156.7.0 with windowless `OnPaint` rendering and keeps wgpu 29. The
+uses CEF 158.0.0+158.0.6 with windowless `OnPaint` rendering and keeps wgpu 29. The
 CEF runtime, helper processes, resources, and sandbox files must be bundled
 beside the app using the platform-specific layout documented by
 `bundle-cef-app`.

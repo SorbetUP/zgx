@@ -151,7 +151,7 @@ wrap_download_handler! {
                     .filter(|owner| owner.has_download_handler())
             });
             let Some(web) = web else {
-                // CEF 156's BeforeDownloadCallback has no cancel method and an
+                // CEF 158's BeforeDownloadCallback has no cancel method and an
                 // empty path means its default temp directory. Give the
                 // download a private, disposable path and cancel it from the
                 // first DownloadItemCallback, the supported cancellation API.

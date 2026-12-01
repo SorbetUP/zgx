@@ -1473,7 +1473,7 @@ pub(super) fn register_browser(browser: &Browser) -> Result<(), String> {
 }
 
 /// Queue a browser close requested from `on_after_created` or another CEF
-/// callback. CEF 156 on macOS can re-enter browser teardown from
+/// callback. CEF 158 on macOS can re-enter browser teardown from
 /// `CloseBrowser` while `do_message_loop_work` is still creating the browser;
 /// keep the real browser tracked, then close it on the next ZGX event-loop
 /// turn, after the active CEF pump has returned.
