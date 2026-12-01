@@ -12,7 +12,7 @@ use zgx::{
     input::{DragPhase, DraggedText, InputEvent, Key, Modifiers, PointerButton},
     scene::{NodeId, Scene},
     style::Styled,
-    web_view::{FindOptions, FindResult, WebProfile, WebView, WebViewBackend, WebViewCommand},
+    web_view::{FindOptions, FindResult, WebView, WebViewBackend, WebViewCommand},
 };
 
 use super::{
@@ -800,10 +800,11 @@ pub(super) fn backend(
     super::cef_open_trace!("BACKEND_BEGIN");
     runtime::initialize()?;
     runtime::ensure_accepting_browsers()?;
-    let (profile, persistent) = match &web.options().profile {
-        WebProfile::Default => ("default".to_owned(), true),
-        WebProfile::Ephemeral => (format!("ephemeral:{}", web.id()), false),
-        WebProfile::Named(id) => (format!("named:{id}"), true),
+    // Same mapping as runtime::persistent_profile_key, so a profile warmed
+    // before the first click is the exact context the first browser reuses.
+    let (profile, persistent) = match runtime::persistent_profile_key(&web.options().profile) {
+        Some(profile) => (profile, true),
+        None => (format!("ephemeral:{}", web.id()), false),
     };
     let context = runtime::request_context(&profile, persistent)?;
     super::cef_open_trace!(&format!("REQUEST_CONTEXT_READY persistent={persistent}"));
