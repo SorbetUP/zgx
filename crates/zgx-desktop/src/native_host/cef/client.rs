@@ -464,6 +464,10 @@ wrap_life_span_handler! {
                     "CEF_ON_BEFORE_CLOSE browser={}",
                     browser.identifier()
                 ));
+                super::cef_open_trace!(&format!(
+                    "CEF_ON_BEFORE_CLOSE browser={}",
+                    browser.identifier()
+                ));
                 (self.callbacks.before_close)(browser.identifier());
             }
         }
