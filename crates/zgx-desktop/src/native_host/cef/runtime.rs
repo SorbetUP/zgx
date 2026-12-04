@@ -1315,6 +1315,14 @@ pub(super) fn persistent_profile_key(profile: &zgx::web_view::WebProfile) -> Opt
 /// its critical path (measured 60-95 ms). Must run on the UI thread, like
 /// `initialize`. Returns Ok(true) when this call performed the CEF
 /// initialization itself (false when the runtime was already up).
+pub(super) fn warmup_runtime() -> Result<bool, String> {
+    let already_initialized = RUNTIME.with(|runtime| runtime.borrow().is_some());
+    initialize()?;
+    ensure_accepting_browsers()?;
+    super::cef_open_trace!("WARMUP_RUNTIME_DONE");
+    Ok(!already_initialized)
+}
+
 pub(super) fn warmup_profile(profile: &zgx::web_view::WebProfile) -> Result<bool, String> {
     let key = persistent_profile_key(profile).ok_or("CEF warmup needs a persistent profile")?;
     // Validate the key before starting CEF: a bad profile name must never

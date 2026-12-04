@@ -64,6 +64,11 @@ pub(crate) fn warmup_profile(profile: &zgx::web_view::WebProfile) -> Result<bool
     runtime::warmup_profile(profile)
 }
 
+/// Prepare the CEF runtime only (see `runtime::warmup_runtime`). UI thread only.
+pub(crate) fn warmup_runtime() -> Result<bool, String> {
+    runtime::warmup_runtime()
+}
+
 pub(crate) fn pump() {
     runtime::pump();
 }
