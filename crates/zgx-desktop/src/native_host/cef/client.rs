@@ -694,6 +694,12 @@ wrap_load_handler! {
             }
             let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else { return };
             super::cef_open_trace!(&format!("MAIN_LOAD_END id={}", self.trace_id));
+            // Exp 4: force an immediate BeginFrame now that the main frame
+            // finished loading, so the first paint does not wait for the next
+            // windowless_frame_rate tick (measured 13-19 ms at 60 Hz).
+            if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
+                host.was_resized();
+            }
             let url = CefString::from(&frame.url()).to_string();
             let (can_go_back, can_go_forward) = browser
                 .map(|browser| (browser.can_go_back() != 0, browser.can_go_forward() != 0))
