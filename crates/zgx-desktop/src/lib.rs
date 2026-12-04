@@ -213,6 +213,18 @@ pub use native_host::cef::permissions::{
 pub fn warmup_cef_profile(profile: zgx::web_view::WebProfile) -> Result<(), String> {
     native_host::cef::warmup_profile(&profile).map(|_| ())
 }
+/// Prepare only the CEF runtime (process startup, no browser context, no
+/// stores, no browser, no page) so a later `warmup_cef_profile`/first page
+/// skips `cef_initialize` (~60 ms cold) on its critical path. Must be called
+/// on the UI thread. Idempotent.
+#[cfg(feature = "cef")]
+pub fn warmup_cef_runtime() -> Result<(), String> {
+    native_host::cef::warmup_runtime().map(|_| ())
+}
+#[cfg(not(feature = "cef"))]
+pub fn warmup_cef_runtime() -> Result<(), String> {
+    Err("this build has no CEF backend".into())
+}
 #[cfg(not(feature = "cef"))]
 pub fn warmup_cef_profile(_profile: zgx::web_view::WebProfile) -> Result<(), String> {
     Err("this build has no CEF backend".into())
