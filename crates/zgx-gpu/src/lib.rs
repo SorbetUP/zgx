@@ -5500,13 +5500,39 @@ impl GpuRenderer {
         let context = GpuContext::new()?;
         Self::create(None, width, height, &context)
     }
-    /// The direct Metal frame's pipelines: a launch's, made ahead (warm.rs),
-    /// or made now.
+    /// Use the launch's direct Metal pipelines once they are ready. The wgpu
+    /// path can draw the entire frame while they compile, and the next
+    /// eligible frame tries again without requesting an idle redraw.
     #[cfg(target_os = "macos")]
     #[cold]
-    fn make_metal_frame(&self) -> Option<metal_frame::MetalFrame> {
-        let parts = self.context.inner.warm_metal.take().flatten();
-        metal_frame::MetalFrame::new(&self.device, &self.queue, parts).ok()
+    fn ready_metal_frame(&self) -> Option<&metal_frame::MetalFrame> {
+        if let Some(frame) = self.metal_frame.get() {
+            return frame.as_ref();
+        }
+        let started = present_log::enabled().then(std::time::Instant::now);
+        let parts = match self.context.inner.warm_metal.try_take() {
+            std::task::Poll::Pending => {
+                present_log::log(|| "gpu metal-frame-warming".into());
+                return None;
+            }
+            // A warmup that reported failure leaves wgpu in charge.
+            std::task::Poll::Ready(Some(None)) => {
+                return self.metal_frame.get_or_init(|| None).as_ref();
+            }
+            std::task::Poll::Ready(parts) => parts.flatten(),
+        };
+        let frame = self
+            .metal_frame
+            .get_or_init(|| metal_frame::MetalFrame::new(&self.device, &self.queue, parts).ok());
+        if let Some(started) = started {
+            present_log::log(|| {
+                format!(
+                    "gpu metal-frame-ready elapsed_us={} created=true",
+                    started.elapsed().as_micros(),
+                )
+            });
+        }
+        frame.as_ref()
     }
     /// A renderer for `window`, on a context made for it, at its size and
     /// scale.
@@ -11839,12 +11865,7 @@ impl GpuRenderer {
                     .features()
                     .contains(wgpu::Features::DUAL_SOURCE_BLENDING))
             // Shader fills and polylines compiled for Metal too.
-            && (!polylines
-                || self
-                    .metal_frame
-                    .get_or_init(|| self.make_metal_frame())
-                    .as_ref()
-                    .is_some_and(|frame| frame.polylines()))
+            && (!polylines || self.ready_metal_frame().is_some_and(|frame| frame.polylines()))
             // Special draws are emitted only after preparing their wgpu
             // pipeline. These caches live for the renderer's lifetime, so
             // empty caches prove the shading scan would accept every draw.
@@ -11857,17 +11878,12 @@ impl GpuRenderer {
                     .chain(bands.iter().flat_map(|band| &band.draws))
                     .all(|draw| match draw.shading {
                 Shading::Fill(id) => self.fill_shaders.get(&id).is_some_and(|shader| {
-                    self.metal_frame
-                        .get_or_init(|| self.make_metal_frame())
-                        .as_ref()
-                        .is_some_and(|frame| {
-                            frame.fills(shader, self.offscreen_waits && !self.presents())
-                        })
+                    self.ready_metal_frame().is_some_and(|frame| {
+                        frame.fills(shader, self.offscreen_waits && !self.presents())
+                    })
                 }),
                 Shading::ImageEffect => self
-                    .metal_frame
-                    .get_or_init(|| self.make_metal_frame())
-                    .as_ref()
+                    .ready_metal_frame()
                     .is_some_and(|frame| frame.image_effects()),
                 // Layer shaders and blend modes take the wgpu path, as layers'
                 // own frames do (gradient text's, `!self.in_layer` above).
@@ -11882,24 +11898,10 @@ impl GpuRenderer {
                 job.mask
                     .is_none_or(|id| self.images.get(&id).is_some_and(|image| image.2.is_some()))
             })
-            && {
-                let was_ready = self.metal_frame.get().is_some();
-                let started = present_log::enabled().then(std::time::Instant::now);
-                let frame = self.metal_frame.get_or_init(|| self.make_metal_frame());
-                if let Some(started) = started {
-                    present_log::log(|| {
-                        format!(
-                            "gpu metal-frame-ready elapsed_us={} created={}",
-                            started.elapsed().as_micros(),
-                            !was_ready
-                        )
-                    });
-                }
-                frame.as_ref().is_some_and(|frame| {
-                    (batches.is_empty() || frame.blurs())
-                        && (effect_jobs.is_empty() || frame.effects())
-                })
-            }
+            && self.ready_metal_frame().is_some_and(|frame| {
+                (batches.is_empty() || frame.blurs())
+                    && (effect_jobs.is_empty() || frame.effects())
+            })
         {
             let catch_up = catch_up.map(|(_, instances)| instances);
             let effects = (&effect_jobs[..], effect_first);
