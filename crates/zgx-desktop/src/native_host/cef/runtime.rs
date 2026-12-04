@@ -1309,10 +1309,9 @@ pub(super) fn persistent_profile_key(profile: &zgx::web_view::WebProfile) -> Opt
     }
 }
 
-/// Prepare CEF and one persistent profile's context and stores WITHOUT
-/// creating any browser or loading any page. Called once the app's UI is
-/// ready, so the first click does not pay runtime init + context creation on
-/// its critical path (measured 60-95 ms). Must run on the UI thread, like
+/// Prepare only the CEF runtime (no profile context, no stores, no browser,
+/// no page), so a later `warmup_profile`/first page skips `cef_initialize`
+/// (~60-95 ms cold) on its critical path. Must run on the UI thread, like
 /// `initialize`. Returns Ok(true) when this call performed the CEF
 /// initialization itself (false when the runtime was already up).
 pub(super) fn warmup_runtime() -> Result<bool, String> {
@@ -1323,6 +1322,12 @@ pub(super) fn warmup_runtime() -> Result<bool, String> {
     Ok(!already_initialized)
 }
 
+/// Prepare CEF and one persistent profile's context and stores WITHOUT
+/// creating any browser or loading any page. Called once the app's UI is
+/// ready, so the first click does not pay runtime init + context creation on
+/// its critical path (measured 60-95 ms). Must run on the UI thread, like
+/// `initialize`. Returns Ok(true) when this call performed the CEF
+/// initialization itself (false when the runtime was already up).
 pub(super) fn warmup_profile(profile: &zgx::web_view::WebProfile) -> Result<bool, String> {
     let key = persistent_profile_key(profile).ok_or("CEF warmup needs a persistent profile")?;
     // Validate the key before starting CEF: a bad profile name must never
