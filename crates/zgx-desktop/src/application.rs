@@ -9977,6 +9977,8 @@ fn note_first_present() {
     FIRST_PRESENT.call_once(|| {
         let mark = first_present_mark();
         zgx::profile::mark(&mark);
+        #[cfg(all(feature = "cef", debug_assertions))]
+        crate::native_host::cef::cef_open_trace!("ZGX_FIRST_PRESENT");
         if zgx::env::var_os("ZGX_SHADER_LOG").is_some_and(|v| v != "0") {
             eprintln!("zgx: {mark}");
         }
