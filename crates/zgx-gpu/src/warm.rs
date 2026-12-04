@@ -10,8 +10,9 @@
 //! spent 0.3 to 0.9 s making them, between the window and the first frame
 //! that took a key. Made here, in parallel with the host's own work (and
 //! with each other: the compiler service runs several at once), they are
-//! taken ready, or waited for if one is not done yet, which is never longer
-//! than making it then.
+//! taken ready. A wgpu frame can run while the optional direct Metal
+//! pipelines are still compiling. A pipeline required for wgpu rendering
+//! is waited for if it is not done yet.
 //!
 //! Only a context prepared in the background (a host's launch) on macOS
 //! warms: a context made in place (tests, offscreen renderers, the
@@ -19,6 +20,8 @@
 //! their frames meet them, as they always have.
 
 use std::cell::RefCell;
+#[cfg(any(target_os = "macos", test))]
+use std::task::Poll;
 use std::thread::JoinHandle;
 
 /// A thing being made on a thread of its own, taken once by whoever needs it.
@@ -73,6 +76,20 @@ impl<T: Send + 'static> Warming<T> {
             });
         }
         value
+    }
+
+    /// Leave an unfinished worker in the slot for the next eligible frame.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn try_take(&self) -> Poll<Option<T>> {
+        if self
+            .0
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, handle)| !handle.is_finished())
+        {
+            return Poll::Pending;
+        }
+        Poll::Ready(self.take())
     }
 }
 
@@ -136,5 +153,82 @@ impl Warm {
             #[cfg(target_os = "macos")]
             metal,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_warmup_keeps_the_worker_surviving_an_early_take() {
+        let (finish, wait) = std::sync::mpsc::channel();
+        let warm = Warming::start("test", move || {
+            wait.recv_timeout(std::time::Duration::from_secs(3))
+                .expect("the renderer must return while the worker is pending");
+            42
+        });
+        assert_eq!(warm.try_take(), Poll::Pending);
+        assert_eq!(warm.try_take(), Poll::Pending);
+        finish.send(()).unwrap();
+        assert_eq!(warm.take(), Some(42));
+        assert_eq!(warm.try_take(), Poll::Ready(None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_frame_draws_while_the_direct_metal_pipelines_are_pending() {
+        use crate::{GpuContext, GpuRenderer, metal_frame::Parts};
+        use zgx::scene::{Color, Layout, NodeKind, Rect, Scene, Style};
+
+        let Ok(mut context) = GpuContext::new() else {
+            eprintln!("no GPU here");
+            return;
+        };
+        let inner = std::rc::Rc::get_mut(&mut context.inner).unwrap();
+        let Ok(parts) = Parts::make(&inner.device) else {
+            eprintln!("no Metal device here");
+            return;
+        };
+        let (finish, wait) = std::sync::mpsc::channel();
+        inner.warm_metal = Warming::start("test metal", move || {
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("a frame must finish while direct Metal is pending");
+            Some(parts)
+        });
+        let mut gpu = GpuRenderer::new_with_context(32, 32, &context).unwrap();
+        let mut scene = Scene::new(32., 32.);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+        scene.append(
+            root,
+            NodeKind::Rect(Color(255, 0, 0, 255)),
+            Style {
+                width: Some(32.),
+                height: Some(32.),
+                ..Default::default()
+            },
+        );
+        scene.flush();
+        let damage = [Rect::new(0., 0., 32., 32.)];
+        gpu.render(&scene, &damage).unwrap();
+        assert!(
+            gpu.metal_frame.get().is_none(),
+            "direct Metal stayed pending"
+        );
+        finish.send(()).unwrap();
+        let fallback = gpu.readback().unwrap();
+        assert_eq!(&fallback[..4], &[255, 0, 0, 255]);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while gpu.ready_metal_frame().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not finish"
+            );
+            std::thread::yield_now();
+        }
+        gpu.render(&scene, &damage).unwrap();
+        assert_eq!(gpu.readback().unwrap(), fallback);
     }
 }
