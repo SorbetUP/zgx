@@ -172,7 +172,7 @@ wrap_download_handler! {
                         callback.cont(Some(&path), 0);
                     }
                     // BeforeDownloadCallback::Continue cannot cancel in CEF
-                    // 156. Do not pass an empty path (which silently writes
+                    // 158. Do not pass an empty path (which silently writes
                     // to the temp directory); use a private target and cancel
                     // via DownloadItemCallback as soon as CEF exposes it.
                     None => continue_to_cancelled_path(id, &callback, &cancel_paths),
@@ -1565,7 +1565,7 @@ wrap_resource_request_handler! {
             _request: Option<&mut Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            // cef-rs 156 defaults this callback to RV_CANCEL. A custom
+            // cef-rs 158 defaults this callback to RV_CANCEL. A custom
             // resource handler must explicitly allow the request to reach
             // `resource_handler`.
             ReturnValue::CONTINUE
